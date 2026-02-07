@@ -10,12 +10,14 @@ use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::result::Result;
+use std::time::Instant;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use anyhow::Context;
 use base::error;
+use base::info;
 use base::FromRawDescriptor;
 use base::IntoRawDescriptor;
 use base::Protection;
@@ -178,6 +180,8 @@ struct VirtioGpuScanout {
 
     resource_id: Option<NonZeroU32>,
     position: Option<(u32, u32)>,
+
+    last_flush: Option<Instant>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -212,6 +216,7 @@ impl VirtioGpuScanout {
             parent_scanout_id: None,
             resource_id: None,
             position: None,
+            last_flush: None,
         }
     }
 
@@ -229,6 +234,7 @@ impl VirtioGpuScanout {
             parent_scanout_id: None,
             resource_id: None,
             position: None,
+            last_flush: None,
         }
     }
 
@@ -393,6 +399,8 @@ impl VirtioGpuScanout {
             _ => return Ok(OkNoData),
         };
 
+        let now = Instant::now();
+
         if let Some(import_id) =
             VirtioGpuScanout::import_resource_to_display(display, surface_id, resource, rutabaga)
         {
@@ -403,6 +411,7 @@ impl VirtioGpuScanout {
                     error!("flip_to failed: {:#}", e);
                     ErrUnspec
                 })?;
+            self.last_flush = Some(now);
             return Ok(OkNoData);
         }
 
@@ -414,9 +423,16 @@ impl VirtioGpuScanout {
             return Ok(OkNoData);
         }
 
-        let fb = display
-            .framebuffer_region(surface_id, 0, 0, self.width, self.height)
-            .ok_or(ErrUnspec)?;
+        let fb = match display.framebuffer_region(surface_id, 0, 0, self.width, self.height) {
+            Some(fb) => fb,
+            None => {
+                error!(
+                    "framebuffer_region returned None for surface_id={}, size={}x{}",
+                    surface_id, self.width, self.height
+                );
+                return Err(ErrUnspec);
+            }
+        };
 
         let mut transfer = Transfer3D::new_2d(0, 0, self.width, self.height, 0);
         transfer.stride = fb.stride();
@@ -428,6 +444,7 @@ impl VirtioGpuScanout {
         rutabaga.transfer_read(0, resource.resource_id, transfer, Some(buf))?;
 
         display.flip(surface_id);
+        self.last_flush = Some(Instant::now());
         Ok(OkNoData)
     }
 
@@ -514,6 +531,11 @@ pub struct VirtioGpu {
     udmabuf_driver: Option<UdmabufDriver>,
     snapshot_scratch_directory: Option<PathBuf>,
     deferred_snapshot_load: Option<VirtioGpuSnapshot>,
+    // Frame skip & FPS tracking
+    flush_counter: u64,
+    flush_pushed: u64,
+    flush_fps_time: std::time::Instant,
+    flush_fps_count: u64,
 }
 
 // Only the 2D mode is supported. Notes on `VirtioGpu` fields:
@@ -624,6 +646,10 @@ impl VirtioGpu {
             udmabuf_driver,
             deferred_snapshot_load: None,
             snapshot_scratch_directory,
+            flush_counter: 0,
+            flush_pushed: 0,
+            flush_fps_time: std::time::Instant::now(),
+            flush_fps_count: 0,
         })
     }
 
@@ -794,6 +820,8 @@ impl VirtioGpu {
             return Ok(OkNoData);
         }
 
+        self.flush_counter += 1;
+
         #[cfg(windows)]
         match self.rutabaga.resource_flush(resource_id) {
             Ok(_) => return Ok(OkNoData),
@@ -820,6 +848,21 @@ impl VirtioGpu {
         if self.cursor_scanout.resource_id == resource_id {
             self.cursor_scanout
                 .flush(&self.display, resource, &mut self.rutabaga)?;
+        }
+
+        self.flush_pushed += 1;
+        self.flush_fps_count += 1;
+
+        // Log FPS every 5 seconds
+        let elapsed = self.flush_fps_time.elapsed();
+        if elapsed.as_secs() >= 5 {
+            let fps = self.flush_fps_count as f64 / elapsed.as_secs_f64();
+            info!(
+                "display: {:.1} FPS pushed ({} pushed / {} total flushes)",
+                fps, self.flush_pushed, self.flush_counter
+            );
+            self.flush_fps_time = std::time::Instant::now();
+            self.flush_fps_count = 0;
         }
 
         Ok(OkNoData)
@@ -1299,7 +1342,23 @@ impl VirtioGpu {
         commands: &mut [u8],
         fence_ids: &[u64],
     ) -> VirtioGpuResult {
-        self.rutabaga.submit_command(ctx_id, commands, fence_ids)?;
+        // Log slow submits with virgl command type (first DWORD: bits 15:8 = cmd type)
+        let start = std::time::Instant::now();
+        let result = self.rutabaga.submit_command(ctx_id, commands, fence_ids);
+        let elapsed = start.elapsed();
+        if elapsed.as_millis() > 100 {
+            let cmd_type = if commands.len() >= 4 {
+                let header = u32::from_le_bytes([commands[0], commands[1], commands[2], commands[3]]);
+                (header >> 8) & 0xFF
+            } else {
+                0
+            };
+            error!(
+                "slow submit_command: virgl_cmd={} ctx={} size={} took {}ms",
+                cmd_type, ctx_id, commands.len(), elapsed.as_millis()
+            );
+        }
+        result?;
         Ok(OkNoData)
     }
 

@@ -648,3 +648,4 @@ tempfile = "3"
 audio_streams = { path = "common/audio_streams" }
 libcras = { path = "libcras_stub" } # ignored by ebuild
 minijail = { path = "third_party/minijail/rust/minijail" } # ignored by ebuild
+rutabaga_gfx = { path = "third_party/rutabaga_gfx" } # patched: stub out nativewindow AHB code

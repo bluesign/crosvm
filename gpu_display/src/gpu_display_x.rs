@@ -21,18 +21,33 @@ use std::os::raw::c_ulong;
 use std::ptr::null;
 use std::ptr::null_mut;
 use std::ptr::NonNull;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use base::AsRawDescriptor;
 use base::RawDescriptor;
 use base::VolatileSlice;
-use libc::shmat;
-use libc::shmctl;
-use libc::shmdt;
-use libc::shmget;
-use libc::IPC_CREAT;
-use libc::IPC_PRIVATE;
-use libc::IPC_RMID;
+// Android's libc crate doesn't expose System V IPC symbols, but the NDK
+// sysroot provides them.  Define the FFI bindings directly for Android.
+#[cfg(not(target_os = "android"))]
+use libc::{shmat, shmctl, shmdt, shmget, IPC_CREAT, IPC_PRIVATE, IPC_RMID};
+
+#[cfg(target_os = "android")]
+use self::sysv_shm::*;
+#[cfg(target_os = "android")]
+mod sysv_shm {
+    use std::ffi::c_void;
+    pub const IPC_CREAT: i32 = 0o1000;
+    pub const IPC_PRIVATE: i32 = 0;
+    pub const IPC_RMID: i32 = 0;
+    unsafe extern "C" {
+        pub fn shmget(key: i32, size: usize, shmflg: i32) -> i32;
+        pub fn shmat(shmid: i32, shmaddr: *const c_void, shmflg: i32) -> *mut c_void;
+        pub fn shmdt(shmaddr: *const c_void) -> i32;
+        pub fn shmctl(shmid: i32, cmd: i32, buf: *mut u8) -> i32;
+    }
+}
+use base::error;
 use linux_input_sys::virtio_input_event;
 use vm_control::gpu::DisplayParameters;
 
@@ -50,6 +65,20 @@ use crate::SysDisplayT;
 
 const BUFFER_COUNT: usize = 2;
 
+// Global flag for trapping X errors during XShmAttach.
+// SAFETY: Only accessed from the single-threaded X event loop.
+static mut SHM_ATTACH_ERROR: bool = false;
+
+unsafe extern "C" fn shm_error_handler(
+    _display: *mut xlib::Display,
+    _event: *mut xlib::XErrorEvent,
+) -> std::os::raw::c_int {
+    SHM_ATTACH_ERROR = true;
+    0
+}
+
+
+
 /// A wrapper for XFree that takes any type.
 /// SAFETY: It is caller's responsibility to ensure that `t` is valid for the entire duration of the
 /// call.
@@ -58,10 +87,17 @@ unsafe fn x_free<T>(t: *mut T) {
 }
 
 #[derive(Clone)]
-struct XDisplay(Rc<NonNull<xlib::Display>>);
+struct XDisplay(Arc<NonNull<xlib::Display>>);
+
+// SAFETY: With XInitThreads() called before XOpenDisplay(), Xlib's Display*
+// is safe to use from multiple threads. The input thread only calls
+// XPending/XNextEvent while the main thread does XShmPutImage/XFlush.
+unsafe impl Send for XDisplay {}
+unsafe impl Sync for XDisplay {}
+
 impl Drop for XDisplay {
     fn drop(&mut self) {
-        if Rc::strong_count(&self.0) == 1 {
+        if Arc::strong_count(&self.0) == 1 {
             // TODO(b/315870313): Add safety comment
             #[allow(clippy::undocumented_unsafe_blocks)]
             unsafe {
@@ -256,27 +292,33 @@ struct Buffer {
     segment_info: Box<xlib::XShmSegmentInfo>,
     size: usize,
     in_use: bool,
+    use_shm: bool,
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        // TODO(b/315870313): Add safety comment
+        // SAFETY: image and segment_info are valid for the lifetime of Buffer.
         #[allow(clippy::undocumented_unsafe_blocks)]
         unsafe {
-            xlib::XShmDetach(self.display.as_ptr(), self.segment_info.as_mut());
-            xlib::XDestroyImage(self.image);
-            shmdt(self.segment_info.shmaddr as *const _);
-            shmctl(self.segment_info.shmid, IPC_RMID, null_mut());
+            if self.use_shm {
+                xlib::XShmDetach(self.display.as_ptr(), self.segment_info.as_mut());
+                xlib::XDestroyImage(self.image);
+                shmdt(self.segment_info.shmaddr as *const _);
+                shmctl(self.segment_info.shmid, IPC_RMID, null_mut());
+            } else {
+                // For non-SHM, XDestroyImage frees the image and its data pointer.
+                xlib::XDestroyImage(self.image);
+            }
         }
     }
 }
 
 impl Buffer {
     fn as_volatile_slice(&self) -> VolatileSlice {
-        // TODO(b/315870313): Add safety comment
+        // SAFETY: image.data is valid for the lifetime of Buffer (either SHM or malloc'd).
         #[allow(clippy::undocumented_unsafe_blocks)]
         unsafe {
-            VolatileSlice::from_raw_parts(self.segment_info.shmaddr as *mut _, self.size)
+            VolatileSlice::from_raw_parts((*self.image).data as *mut _, self.size)
         }
     }
 
@@ -310,6 +352,7 @@ struct XSurface {
     buffers: [Option<Buffer>; BUFFER_COUNT],
     buffer_next: usize,
     buffer_completion_type: u32,
+    shm_available: bool,
 
     // Fields for handling window close requests
     delete_window_atom: c_ulong,
@@ -332,7 +375,7 @@ impl XSurface {
             _ => {
                 // If there is no buffer, that means the framebuffer was never set and we should
                 // simply blank the window with arbitrary contents.
-                // TODO(b/315870313): Add safety comment
+                // SAFETY: display and window are valid.
                 #[allow(clippy::undocumented_unsafe_blocks)]
                 unsafe {
                     xlib::XClearWindow(self.display.as_ptr(), self.window);
@@ -340,25 +383,41 @@ impl XSurface {
                 return;
             }
         };
-        // Mark the buffer as in use. When the XShmCompletionEvent occurs, this will get marked
-        // false.
-        buffer.in_use = true;
-        // TODO(b/315870313): Add safety comment
+        // SAFETY: display, window, gc, and buffer.image are valid.
         #[allow(clippy::undocumented_unsafe_blocks)]
         unsafe {
-            xlib::XShmPutImage(
-                self.display.as_ptr(),
-                self.window,
-                self.gc,
-                buffer.image,
-                0, // src x
-                0, // src y
-                0, // dst x
-                0, // dst y
-                self.width,
-                self.height,
-                true as i32, /* send XShmCompletionEvent event */
-            );
+            if buffer.use_shm {
+                // Fire-and-forget SHM: no completion event, no XSync.
+                // Double buffering ensures the X server finishes reading buffer N
+                // before we reuse it (we write buffer N+1 in between).
+                xlib::XShmPutImage(
+                    self.display.as_ptr(),
+                    self.window,
+                    self.gc,
+                    buffer.image,
+                    0, // src x
+                    0, // src y
+                    0, // dst x
+                    0, // dst y
+                    self.width,
+                    self.height,
+                    false as i32, /* no completion event */
+                );
+            } else {
+                // Non-SHM path: synchronous copy, buffer is never "in use".
+                xlib::XPutImage(
+                    self.display.as_ptr(),
+                    self.window,
+                    self.gc,
+                    buffer.image,
+                    0, // src x
+                    0, // src y
+                    0, // dst x
+                    0, // dst y
+                    self.width,
+                    self.height,
+                );
+            }
             self.display.flush();
         }
     }
@@ -373,53 +432,121 @@ impl XSurface {
             return self.buffers[buffer_index].as_ref();
         }
         // The buffer_index is valid and the buffer was never created, so we create it now.
-        // TODO(b/315870313): Add safety comment
+        // SAFETY: All X11 pointers (display, visual) are valid for the lifetime of XSurface.
         #[allow(clippy::undocumented_unsafe_blocks)]
         unsafe {
-            // The docs for XShmCreateImage imply that XShmSegmentInfo must be allocated to live at
-            // least as long as the XImage, which probably means it can't move either. Use a Box in
-            // order to fulfill those requirements.
-            let mut segment_info: Box<xlib::XShmSegmentInfo> = Box::new(zeroed());
-            let image = xlib::XShmCreateImage(
+            if self.shm_available {
+                // Try the XShm path first.
+                if let Some(buf) = self.allocate_shm_buffer() {
+                    error!("allocated SHM buffer index={} size={}x{}", buffer_index, self.width, self.height);
+                    self.buffers[buffer_index] = Some(buf);
+                    return self.buffers[buffer_index].as_ref();
+                }
+                // SHM allocation failed at runtime, fall through to non-SHM.
+                error!("SHM buffer allocation failed, falling back to non-SHM");
+            }
+            // Non-SHM fallback: use XCreateImage with malloc'd memory.
+            error!("allocating non-SHM buffer index={} size={}x{} depth={}", buffer_index, self.width, self.height, self.depth);
+            let image = xlib::XCreateImage(
                 self.display.as_ptr(),
                 self.visual,
                 self.depth,
                 xlib::ZPixmap as i32,
-                null_mut(),
-                segment_info.as_mut(),
+                0,          // offset
+                null_mut(), // data (set below)
                 self.width,
                 self.height,
+                32,         // bitmap_pad
+                0,          // bytes_per_line (0 = auto-calculate)
             );
             if image.is_null() {
+                error!("XCreateImage returned NULL for {}x{} depth={}", self.width, self.height, self.depth);
                 return None;
             }
             let size = (*image)
                 .bytes_per_line
                 .checked_mul((*image).height)
                 .unwrap();
-            segment_info.shmid = shmget(IPC_PRIVATE, size as usize, IPC_CREAT | 0o777);
-            if segment_info.shmid == -1 {
+            let data = libc::malloc(size as usize) as *mut ::std::os::raw::c_char;
+            if data.is_null() {
                 xlib::XDestroyImage(image);
                 return None;
             }
-            segment_info.shmaddr = shmat(segment_info.shmid, null_mut(), 0) as *mut _;
-            if segment_info.shmaddr == (-1isize) as *mut _ {
-                xlib::XDestroyImage(image);
-                shmctl(segment_info.shmid, IPC_RMID, null_mut());
-                return None;
-            }
-            (*image).data = segment_info.shmaddr;
-            segment_info.readOnly = true as i32;
-            xlib::XShmAttach(self.display.as_ptr(), segment_info.as_mut());
+            // Zero-fill the buffer.
+            libc::memset(data as *mut _, 0, size as usize);
+            (*image).data = data;
+            error!("non-SHM buffer allocated successfully: bytes_per_line={} total_size={}", (*image).bytes_per_line, size);
             self.buffers[buffer_index] = Some(Buffer {
                 display: self.display.clone(),
                 image,
-                segment_info,
+                segment_info: Box::new(zeroed()),
                 size: size as usize,
                 in_use: false,
+                use_shm: false,
             });
             self.buffers[buffer_index].as_ref()
         }
+    }
+
+    /// Tries to allocate a buffer using XShm. Returns None if SHM allocation fails.
+    unsafe fn allocate_shm_buffer(&self) -> Option<Buffer> {
+        let mut segment_info: Box<xlib::XShmSegmentInfo> = Box::new(zeroed());
+        let image = xlib::XShmCreateImage(
+            self.display.as_ptr(),
+            self.visual,
+            self.depth,
+            xlib::ZPixmap as i32,
+            null_mut(),
+            segment_info.as_mut(),
+            self.width,
+            self.height,
+        );
+        if image.is_null() {
+            return None;
+        }
+        let size = (*image)
+            .bytes_per_line
+            .checked_mul((*image).height)
+            .unwrap();
+        segment_info.shmid = shmget(IPC_PRIVATE, size as usize, IPC_CREAT | 0o777);
+        if segment_info.shmid == -1 {
+            xlib::XDestroyImage(image);
+            return None;
+        }
+        segment_info.shmaddr = shmat(segment_info.shmid, null_mut(), 0) as *mut _;
+        if segment_info.shmaddr == (-1isize) as *mut _ {
+            xlib::XDestroyImage(image);
+            shmctl(segment_info.shmid, IPC_RMID, null_mut());
+            return None;
+        }
+        (*image).data = segment_info.shmaddr;
+        segment_info.readOnly = true as i32;
+
+        // Trap X errors during XShmAttach — if the X server rejects the
+        // SHM segment (e.g. ashmem permission issue), fall back gracefully
+        // instead of crashing on the next XShmPutImage.
+        SHM_ATTACH_ERROR = false;
+        let old_handler = xlib::XSetErrorHandler(Some(shm_error_handler));
+        xlib::XShmAttach(self.display.as_ptr(), segment_info.as_mut());
+        xlib::XSync(self.display.as_ptr(), 0);
+        xlib::XSetErrorHandler(old_handler);
+
+        if SHM_ATTACH_ERROR {
+            error!("XShmAttach failed (BadAccess), falling back to non-SHM");
+            shmdt(segment_info.shmaddr as *const _);
+            shmctl(segment_info.shmid, IPC_RMID, null_mut());
+            xlib::XDestroyImage(image);
+            return None;
+        }
+
+        Some(Buffer {
+            display: self.display.clone(),
+            image,
+            segment_info,
+            size: size as usize,
+            in_use: false,
+            use_shm: true,
+        })
     }
 }
 
@@ -500,6 +627,9 @@ pub struct DisplayX {
     keycode_translator: KeycodeTranslator,
     current_event: Option<XEvent>,
     mt_tracking_id: u16,
+    shm_available: bool,
+    // Input thread fields
+    input_thread: Option<JoinHandle<()>>,
 }
 
 impl DisplayX {
@@ -515,6 +645,11 @@ impl DisplayX {
         // TODO(b/315870313): Add safety comment
         #[allow(clippy::undocumented_unsafe_blocks)]
         unsafe {
+            // Enable Xlib thread safety before opening the display.
+            // This allows the input thread to call XPending/XNextEvent
+            // concurrently with the main thread's XShmPutImage/XFlush.
+            xlib::XInitThreads();
+
             // Open the display
             let display = match NonNull::new(xlib::XOpenDisplay(
                 display_cstr
@@ -522,14 +657,13 @@ impl DisplayX {
                     .map(|s| CStr::as_ptr(s))
                     .unwrap_or(null()),
             )) {
-                Some(display_ptr) => XDisplay(Rc::new(display_ptr)),
+                Some(display_ptr) => XDisplay(Arc::new(display_ptr)),
                 None => return Err(GpuDisplayError::Connect),
             };
 
-            // Check for required extension.
-            if !display.supports_shm() {
-                return Err(GpuDisplayError::RequiredFeature("xshm extension"));
-            }
+            // Check for XShm extension (optional - fallback to XPutImage if unavailable).
+            let shm_available = display.supports_shm();
+            error!("X11 display opened successfully, shm_available={}", shm_available);
 
             let screen = display
                 .default_screen()
@@ -573,6 +707,8 @@ impl DisplayX {
                 keycode_translator,
                 current_event: None,
                 mt_tracking_id: 0,
+                shm_available,
+                input_thread: None,
             })
         }
     }
@@ -586,10 +722,157 @@ impl DisplayX {
     pub fn current_tracking_id(&self) -> i32 {
         self.mt_tracking_id as i32
     }
+
+    /// Starts a dedicated input thread that reads X11 key/button/motion events
+    /// and writes them directly to the event device socket fds.
+    /// Non-input events (Expose, ShmCompletion, ClientMessage) are discarded
+    /// since they're not critical (Expose only fires before input thread starts,
+    /// ShmCompletion unused in fire-and-forget mode, ClientMessage only for window close).
+    ///
+    /// `keyboard_fd` and `touchscreen_fd` are dup'd raw fds for the event device sockets.
+    pub fn start_input_thread(&mut self, keyboard_fd: RawDescriptor, touchscreen_fd: RawDescriptor, _mouse_fd: RawDescriptor) {
+        if self.input_thread.is_some() {
+            return;
+        }
+
+        let display = self.display.clone();
+        let keycode_translator = KeycodeTranslator::new(KeycodeTypes::XkbScancode);
+
+        let handle = std::thread::Builder::new()
+            .name("x11-input".into())
+            .spawn(move || {
+                input_thread_main(display, keycode_translator, keyboard_fd, touchscreen_fd);
+            })
+            .expect("failed to spawn x11 input thread");
+
+        self.input_thread = Some(handle);
+        error!("X11 input thread started");
+    }
+}
+
+/// Write raw virtio_input_event bytes + SYN_REPORT to a socket fd.
+fn write_events_to_fd(fd: RawDescriptor, events: &[virtio_input_event]) {
+    use zerocopy::IntoBytes;
+    for event in events {
+        let bytes = event.as_bytes();
+        // SAFETY: fd is a valid dup'd socket descriptor, bytes is a valid slice.
+        unsafe {
+            libc::write(fd, bytes.as_ptr() as *const c_void, bytes.len());
+        }
+    }
+    let syn = virtio_input_event::syn();
+    let syn_bytes = syn.as_bytes();
+    unsafe {
+        libc::write(fd, syn_bytes.as_ptr() as *const c_void, syn_bytes.len());
+    }
+}
+
+fn input_thread_main(
+    display: XDisplay,
+    keycode_translator: KeycodeTranslator,
+    keyboard_fd: RawDescriptor,
+    touchscreen_fd: RawDescriptor,
+) {
+    let mut mt_tracking_id: u16 = 0;
+
+    loop {
+        // XNextEvent blocks, but with XInitThreads it releases the Xlib lock
+        // while waiting, allowing the main thread to do XShmPutImage/XFlush.
+        let ev: xlib::XEvent = unsafe {
+            let mut ev = zeroed();
+            xlib::XNextEvent(display.as_ptr(), &mut ev);
+            ev
+        };
+
+        let event_type = unsafe { ev.type_ } as u32;
+
+        match event_type {
+            xlib::KeyPress | xlib::KeyRelease => {
+                let xkey = unsafe { ev.xkey };
+                if let Some(linux_keycode) = keycode_translator.translate(xkey.keycode as u32) {
+                    let down = event_type == xlib::KeyPress;
+                    let events = vec![virtio_input_event::key(linux_keycode, down, false)];
+                    write_events_to_fd(keyboard_fd, &events);
+                }
+            }
+            xlib::ButtonPress | xlib::ButtonRelease => {
+                let xbutton = unsafe { ev.xbutton };
+                let pressed = event_type == xlib::ButtonPress;
+
+                if xbutton.button == xlib::Button1 {
+                    let mut events = vec![virtio_input_event::multitouch_slot(0)];
+                    if pressed {
+                        let tid = mt_tracking_id as i32;
+                        mt_tracking_id = mt_tracking_id.wrapping_add(1);
+                        events.push(virtio_input_event::multitouch_tracking_id(tid));
+                        events.push(virtio_input_event::multitouch_absolute_x(max(0, xbutton.x)));
+                        events.push(virtio_input_event::multitouch_absolute_y(max(0, xbutton.y)));
+                    } else {
+                        events.push(virtio_input_event::multitouch_tracking_id(-1));
+                    }
+                    write_events_to_fd(touchscreen_fd, &events);
+                } else if xbutton.button == 3 {
+                    let mut events = vec![
+                        virtio_input_event::multitouch_slot(0),
+                        virtio_input_event::multitouch_absolute_x(max(0, xbutton.x)),
+                        virtio_input_event::multitouch_absolute_y(max(0, xbutton.y)),
+                        virtio_input_event::right_click(pressed),
+                    ];
+                    if pressed {
+                        let tid = mt_tracking_id as i32;
+                        mt_tracking_id = mt_tracking_id.wrapping_add(1);
+                        events.insert(1, virtio_input_event::multitouch_tracking_id(tid));
+                    } else {
+                        events.insert(1, virtio_input_event::multitouch_tracking_id(-1));
+                    }
+                    write_events_to_fd(touchscreen_fd, &events);
+                } else if xbutton.button == 2 {
+                    let mut events = vec![
+                        virtio_input_event::multitouch_slot(0),
+                        virtio_input_event::multitouch_absolute_x(max(0, xbutton.x)),
+                        virtio_input_event::multitouch_absolute_y(max(0, xbutton.y)),
+                        virtio_input_event::middle_click(pressed),
+                    ];
+                    if pressed {
+                        let tid = mt_tracking_id as i32;
+                        mt_tracking_id = mt_tracking_id.wrapping_add(1);
+                        events.insert(1, virtio_input_event::multitouch_tracking_id(tid));
+                    } else {
+                        events.insert(1, virtio_input_event::multitouch_tracking_id(-1));
+                    }
+                    write_events_to_fd(touchscreen_fd, &events);
+                }
+            }
+            xlib::MotionNotify => {
+                let xmotion = unsafe { ev.xmotion };
+                if xmotion.state & xlib::Button1Mask != 0 {
+                    let current_tid = if mt_tracking_id == 0 { 0 } else { (mt_tracking_id - 1) as i32 };
+                    let events = vec![
+                        virtio_input_event::multitouch_slot(0),
+                        virtio_input_event::multitouch_tracking_id(current_tid),
+                        virtio_input_event::multitouch_absolute_x(max(0, xmotion.x)),
+                        virtio_input_event::multitouch_absolute_y(max(0, xmotion.y)),
+                    ];
+                    write_events_to_fd(touchscreen_fd, &events);
+                }
+            }
+            _ => {
+                // Non-input events (Expose, ShmCompletion, ClientMessage) are
+                // discarded. Expose is harmless to miss because the GPU worker
+                // continuously redraws via flip(). ShmCompletion is unused in
+                // fire-and-forget mode.
+            }
+        }
+    }
 }
 
 impl DisplayT for DisplayX {
     fn pending_events(&self) -> bool {
+        if self.input_thread.is_some() {
+            // Input thread is running — it handles all X events.
+            // Don't let the main thread consume events from the X fd.
+            return false;
+        }
         // TODO(b/315870313): Add safety comment
         #[allow(clippy::undocumented_unsafe_blocks)]
         unsafe {
@@ -635,12 +918,11 @@ impl DisplayT for DisplayX {
                 event: button_event,
                 pressed,
             } => {
-                // We only support a single touch from button 1 (left mouse button).
-                // TODO(tutankhamen): slot is always 0, because all the input
-                // events come from mouse device, i.e. only one touch is possible at a time.
-                // Full MT protocol has to be implemented and properly wired later.
-                if button_event.button & xlib::Button1 != 0 {
-                    // The touch event *must* be first per the Linux input subsystem's guidance.
+                if button_event.button == xlib::Button1 {
+                    // Left click → multitouch touchscreen event
+                    // TODO(tutankhamen): slot is always 0, because all the input
+                    // events come from mouse device, i.e. only one touch is possible at a time.
+                    // Full MT protocol has to be implemented and properly wired later.
                     let mut events = vec![virtio_input_event::multitouch_slot(0)];
 
                     if pressed {
@@ -659,6 +941,44 @@ impl DisplayT for DisplayX {
                         events.push(virtio_input_event::multitouch_tracking_id(-1));
                     }
 
+                    return Some(GpuDisplayEvents {
+                        events,
+                        device_type: EventDeviceKind::Touchscreen,
+                    });
+                } else if button_event.button == 3 {
+                    // Button3 (right click / two-finger tap) → touchscreen with BTN_RIGHT
+                    let mut events = vec![
+                        virtio_input_event::multitouch_slot(0),
+                        virtio_input_event::multitouch_absolute_x(max(0, button_event.x)),
+                        virtio_input_event::multitouch_absolute_y(max(0, button_event.y)),
+                        virtio_input_event::right_click(pressed),
+                    ];
+                    if pressed {
+                        events.insert(1, virtio_input_event::multitouch_tracking_id(
+                            self.next_tracking_id(),
+                        ));
+                    } else {
+                        events.insert(1, virtio_input_event::multitouch_tracking_id(-1));
+                    }
+                    return Some(GpuDisplayEvents {
+                        events,
+                        device_type: EventDeviceKind::Touchscreen,
+                    });
+                } else if button_event.button == 2 {
+                    // Button2 (middle click) → touchscreen with BTN_MIDDLE
+                    let mut events = vec![
+                        virtio_input_event::multitouch_slot(0),
+                        virtio_input_event::multitouch_absolute_x(max(0, button_event.x)),
+                        virtio_input_event::multitouch_absolute_y(max(0, button_event.y)),
+                        virtio_input_event::middle_click(pressed),
+                    ];
+                    if pressed {
+                        events.insert(1, virtio_input_event::multitouch_tracking_id(
+                            self.next_tracking_id(),
+                        ));
+                    } else {
+                        events.insert(1, virtio_input_event::multitouch_tracking_id(-1));
+                    }
                     return Some(GpuDisplayEvents {
                         events,
                         device_type: EventDeviceKind::Touchscreen,
@@ -732,8 +1052,11 @@ impl DisplayT for DisplayX {
             let gc = xlib::XCreateGC(self.display.as_ptr(), window, 0, null_mut());
 
             // Because the event is from an extension, its type must be calculated dynamically.
-            let buffer_completion_type =
-                xlib::XShmGetEventBase(self.display.as_ptr()) as u32 + xlib::ShmCompletion;
+            let buffer_completion_type = if self.shm_available {
+                xlib::XShmGetEventBase(self.display.as_ptr()) as u32 + xlib::ShmCompletion
+            } else {
+                u32::MAX // unused sentinel when SHM is not available
+            };
 
             // Mark this window as responding to close requests.
             let mut delete_window_atom =
@@ -778,10 +1101,15 @@ impl DisplayT for DisplayX {
                 buffers: Default::default(),
                 buffer_next: 0,
                 buffer_completion_type,
+                shm_available: self.shm_available,
                 delete_window_atom,
                 close_requested: false,
             }))
         }
+    }
+
+    fn start_input_thread(&mut self, keyboard_fd: RawDescriptor, touchscreen_fd: RawDescriptor, mouse_fd: RawDescriptor) {
+        DisplayX::start_input_thread(self, keyboard_fd, touchscreen_fd, mouse_fd);
     }
 }
 

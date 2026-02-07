@@ -2813,3 +2813,51 @@ extern "C" {
         arg8: ::std::os::raw::c_uint,
     ) -> *mut XImage;
 }
+extern "C" {
+    pub fn XCreateImage(
+        arg1: *mut Display,
+        arg2: *mut Visual,
+        arg3: ::std::os::raw::c_uint,
+        arg4: ::std::os::raw::c_int,
+        arg5: ::std::os::raw::c_int,
+        arg6: *mut ::std::os::raw::c_char,
+        arg7: ::std::os::raw::c_uint,
+        arg8: ::std::os::raw::c_uint,
+        arg9: ::std::os::raw::c_int,
+        arg10: ::std::os::raw::c_int,
+    ) -> *mut XImage;
+}
+extern "C" {
+    pub fn XPutImage(
+        arg1: *mut Display,
+        arg2: Drawable,
+        arg3: GC,
+        arg4: *mut XImage,
+        arg5: ::std::os::raw::c_int,
+        arg6: ::std::os::raw::c_int,
+        arg7: ::std::os::raw::c_int,
+        arg8: ::std::os::raw::c_int,
+        arg9: ::std::os::raw::c_uint,
+        arg10: ::std::os::raw::c_uint,
+    ) -> ::std::os::raw::c_int;
+}
+extern "C" {
+    pub fn XSync(
+        arg1: *mut Display,
+        arg2: ::std::os::raw::c_int,
+    ) -> ::std::os::raw::c_int;
+}
+pub type XErrorHandler = Option<
+    unsafe extern "C" fn(
+        arg1: *mut Display,
+        arg2: *mut XErrorEvent,
+    ) -> ::std::os::raw::c_int,
+>;
+extern "C" {
+    pub fn XSetErrorHandler(
+        arg1: XErrorHandler,
+    ) -> XErrorHandler;
+}
+extern "C" {
+    pub fn XInitThreads() -> ::std::os::raw::c_int;
+}

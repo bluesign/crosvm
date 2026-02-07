@@ -1394,6 +1394,12 @@ pub struct RunCommand {
     /// MAC address for VM
     pub mac_address: Option<net_util::MacAddress>,
 
+    #[argh(option, arg_name = "N")]
+    /// maximum number of 4KB pages allowed for guest memory. 2MB regions that fail
+    /// THP allocation are released instead of falling back to 4KB pages.
+    /// The VM starts with less memory but better huge page coverage.
+    pub max_4k_pages: Option<u64>,
+
     #[cfg(all(unix, feature = "media", feature = "video-decoder"))]
     #[argh(option, arg_name = "[backend]")]
     /// add a virtio-media adapter device.
@@ -2393,6 +2399,8 @@ impl TryFrom<RunCommand> for super::config::Config {
             cfg.no_pmu = cmd.no_pmu.unwrap_or_default();
             cfg.swiotlb = cmd.swiotlb;
         }
+
+        cfg.max_4k_pages = cmd.max_4k_pages;
 
         #[cfg(all(target_os = "android", target_arch = "aarch64"))]
         {

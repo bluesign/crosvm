@@ -346,6 +346,22 @@ fn create_virtio_devices(
                     jail: simple_jail(cfg.jail_config.as_ref(), "input_device")?,
                 });
                 event_devices.push(EventDevice::touchscreen(event_device_socket));
+
+                // Also create a mouse device for right-click and middle-click support
+                let (mouse_event_socket, mouse_virtio_socket) =
+                    StreamChannel::pair(BlockingMode::Nonblocking, FramingMode::Byte)
+                        .context("failed to create mouse socket")?;
+                let mouse_dev = virtio::input::new_mouse(
+                    u32::MAX - 1,
+                    mouse_virtio_socket,
+                    virtio::base_features(cfg.protection_type),
+                )
+                .context("failed to set up mouse device")?;
+                devs.push(VirtioDeviceStub {
+                    dev: Box::new(mouse_dev),
+                    jail: simple_jail(cfg.jail_config.as_ref(), "input_device")?,
+                });
+                event_devices.push(EventDevice::mouse(mouse_event_socket));
             }
             if cfg.display_window_keyboard {
                 let (event_device_socket, virtio_dev_socket) =
@@ -1666,11 +1682,170 @@ fn punch_holes_in_guest_mem_layout_for_mappings(
         .collect())
 }
 
+/// Handle that holds a reservation of physical memory via mmap+mlock.
+/// The physical pages are pinned until this handle is dropped, preventing other
+/// processes from consuming them. Drop this immediately before pre-faulting the
+/// real guest memory so the freed pages are available for reuse.
+struct HugePageReservation {
+    ptr: *mut libc::c_void,
+    size: usize,
+    fd: i32,
+}
+
+impl Drop for HugePageReservation {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.ptr, self.size);
+            libc::close(self.fd);
+        }
+        log::info!("Released huge page reservation ({} MB)", self.size / (1024 * 1024));
+    }
+}
+
+/// Reserve huge pages by allocating a memfd at full size, pre-faulting with MADV_HUGEPAGE,
+/// counting results, and keeping the pages mlocked. Walking from offset 0 forward, we count
+/// huge pages and 4KB fallback regions until the 4KB cap is exceeded, then ftruncate the
+/// memfd to the effective size. The reservation holds physical pages until dropped.
+/// Returns (effective_bytes, reservation_handle).
+fn reserve_huge_pages(requested_bytes: u64, max_4k_pages: Option<u64>) -> (u64, Option<HugePageReservation>) {
+    let huge_page_size = 2 * 1024 * 1024usize; // 2MB
+    let page_size = 4096usize;
+    let size = requested_bytes as usize;
+
+    log::info!("Reserving huge pages for {} MB", size / (1024 * 1024));
+
+    // Memory reclaim (force_empty, drop_caches, compact_memory) is now done
+    // in the launch script before crosvm starts, so the user can monitor progress.
+
+    // Create memfd at full requested size.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_memfd_create,
+            b"hugepage_reserve\0".as_ptr(),
+            0u32,
+        ) as i32
+    };
+    if fd < 0 {
+        log::warn!("reserve_huge_pages: memfd_create failed, using full size");
+        return (requested_bytes, None);
+    }
+    if unsafe { libc::ftruncate(fd, size as libc::off_t) } != 0 {
+        log::warn!("reserve_huge_pages: ftruncate failed, using full size");
+        unsafe { libc::close(fd) };
+        return (requested_bytes, None);
+    }
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        log::warn!("reserve_huge_pages: mmap failed, using full size");
+        unsafe { libc::close(fd) };
+        return (requested_bytes, None);
+    }
+    let base = ptr as *mut u8;
+
+    unsafe {
+        libc::madvise(ptr, size, libc::MADV_HUGEPAGE);
+
+        // Pre-fault at 2MB stride.
+        for offset in (0..size).step_by(huge_page_size) {
+            std::ptr::write_volatile(base.add(offset), 0u8);
+        }
+
+        // Walk from offset 0 forward, counting huge and 4KB regions.
+        // Stop when the 4KB cap is exceeded — everything after is discarded.
+        let pages_per_huge = huge_page_size / page_size; // 512
+        let max_4k = max_4k_pages.unwrap_or(u64::MAX);
+        let mut huge_count: u64 = 0;
+        let mut kept_4k_regions: u64 = 0;
+        let mut kept_4k_pages: u64 = 0;
+        let mut effective_regions: u64 = 0;
+
+        for offset in (0..size).step_by(huge_page_size) {
+            let check_addr = base.add(offset + page_size);
+            let mut vec: [u8; 1] = [0];
+            let ret = libc::mincore(
+                check_addr as *mut libc::c_void,
+                page_size,
+                vec.as_mut_ptr(),
+            );
+            let is_huge = ret == 0 && (vec[0] & 1) != 0;
+
+            if is_huge {
+                huge_count += 1;
+                effective_regions += 1;
+            } else if kept_4k_pages + pages_per_huge as u64 <= max_4k {
+                kept_4k_regions += 1;
+                kept_4k_pages += pages_per_huge as u64;
+                effective_regions += 1;
+            } else {
+                break; // Cap exceeded — discard from here onward
+            }
+        }
+
+        let effective_bytes = effective_regions * huge_page_size as u64;
+        let effective_size = effective_bytes as usize;
+        let total_regions = size / huge_page_size;
+
+        log::info!(
+            "reservation: {} huge pages ({} MB), {} 4KB regions ({} pages), {} dropped. effective = {} MB (of {} MB)",
+            huge_count,
+            huge_count * 2,
+            kept_4k_regions,
+            kept_4k_pages,
+            total_regions as u64 - effective_regions,
+            effective_bytes / (1024 * 1024),
+            size / (1024 * 1024),
+        );
+
+        // Truncate memfd to effective size (drops tail pages).
+        libc::ftruncate(fd, effective_size as libc::off_t);
+
+        // Remap to effective size.
+        libc::munmap(ptr, size);
+        let new_ptr = libc::mmap(
+            std::ptr::null_mut(),
+            effective_size,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd,
+            0,
+        );
+        if new_ptr == libc::MAP_FAILED {
+            log::warn!("reserve_huge_pages: remap failed, pages not held");
+            libc::close(fd);
+            return (effective_bytes, None);
+        }
+
+        // mlock to pin all kept pages in physical memory.
+        if libc::mlock(new_ptr, effective_size) != 0 {
+            log::warn!(
+                "reserve_huge_pages: mlock failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        (effective_bytes, Some(HugePageReservation {
+            ptr: new_ptr,
+            size: effective_size,
+            fd,
+        }))
+    }
+}
+
 fn create_guest_memory(
     cfg: &Config,
     components: &VmComponents,
     arch_memory_layout: &<Arch as LinuxArch>::ArchMemoryLayout,
     hypervisor: &impl Hypervisor,
+    reservation: Option<HugePageReservation>,
 ) -> Result<GuestMemory> {
     let guest_mem_layout = Arch::guest_memory_layout(components, arch_memory_layout, hypervisor)
         .context("failed to create guest memory layout")?;
@@ -1696,6 +1871,60 @@ fn create_guest_memory(
         mem_policy |= MemoryPolicy::USE_PUNCHHOLE_LOCKED;
     }
     guest_mem.set_memory_policy(mem_policy);
+
+    // Raise RLIMIT_MEMLOCK to unlimited (requires CAP_SYS_RESOURCE, i.e. root).
+    let new_rlimit = libc::rlimit {
+        rlim_cur: libc::RLIM_INFINITY,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    if unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &new_rlimit) } != 0 {
+        log::warn!(
+            "setrlimit(RLIMIT_MEMLOCK, RLIM_INFINITY) failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    // Prepare memory for huge page allocation.
+    if cfg.protection_type.isolates_memory() {
+        if reservation.is_some() {
+            // Drop the reservation right before pre-faulting. This releases the mlocked
+            // physical pages back to the kernel's buddy allocator as contiguous blocks,
+            // making them immediately available for the guest memfd allocation below.
+            log::info!("Dropping huge page reservation to free pages for guest memory");
+            drop(reservation);
+        } else {
+            // Memory reclaim is done in the launch script before crosvm starts.
+            log::info!("No huge page reservation; relying on pre-launch memory prep");
+        }
+
+        // Pre-fault guest memory with huge pages and mlock to pin them.
+        let huge_page_size = 2 * 1024 * 1024usize; // 2MB
+
+        for region in guest_mem.regions() {
+            let ptr = region.host_addr as *mut u8;
+            let size = region.size;
+            unsafe {
+                libc::madvise(ptr as *mut libc::c_void, size, libc::MADV_HUGEPAGE);
+                log::info!(
+                    "region {:p} size {} ({} MB): pre-faulting at 2MB stride",
+                    ptr, size, size / (1024 * 1024),
+                );
+                for offset in (0..size).step_by(huge_page_size) {
+                    std::ptr::write_volatile(ptr.add(offset), 0u8);
+                }
+                // mlock entire region to pin all pages
+                if libc::mlock(ptr as *mut libc::c_void, size) != 0 {
+                    log::warn!(
+                        "region {:p}: mlock failed: {}",
+                        ptr,
+                        std::io::Error::last_os_error()
+                    );
+                } else {
+                    log::info!("region {:p}: pre-fault + mlock complete ({} MB)", ptr, size / (1024 * 1024));
+                }
+            }
+        }
+    }
 
     if cfg.unmap_guest_memory_on_fork {
         // Note that this isn't compatible with sandboxing. We could potentially fix that by
@@ -1723,7 +1952,7 @@ fn run_gz(device_path: Option<&Path>, cfg: Config, components: VmComponents) -> 
 
     let arch_memory_layout =
         Arch::arch_memory_layout(&components).context("failed to create arch memory layout")?;
-    let guest_mem = create_guest_memory(&cfg, &components, &arch_memory_layout, &gzvm)?;
+    let guest_mem = create_guest_memory(&cfg, &components, &arch_memory_layout, &gzvm, None)?;
 
     #[cfg(feature = "swap")]
     let swap_controller = if let Some(swap_dir) = cfg.swap_dir.as_ref() {
@@ -1784,7 +2013,7 @@ fn run_halla(
 
     let arch_memory_layout =
         Arch::arch_memory_layout(&components).context("failed to create arch memory layout")?;
-    let guest_mem = create_guest_memory(&cfg, &components, &arch_memory_layout, &hvm)?;
+    let guest_mem = create_guest_memory(&cfg, &components, &arch_memory_layout, &hvm, None)?;
 
     #[cfg(feature = "swap")]
     let swap_controller = if let Some(swap_dir) = cfg.swap_dir.as_ref() {
@@ -1841,7 +2070,7 @@ fn run_kvm(device_path: Option<&Path>, cfg: Config, components: VmComponents) ->
 
     let arch_memory_layout =
         Arch::arch_memory_layout(&components).context("failed to create arch memory layout")?;
-    let guest_mem = create_guest_memory(&cfg, &components, &arch_memory_layout, &kvm)?;
+    let guest_mem = create_guest_memory(&cfg, &components, &arch_memory_layout, &kvm, None)?;
 
     #[cfg(feature = "swap")]
     let swap_controller = if let Some(swap_dir) = cfg.swap_dir.as_ref() {
@@ -1945,12 +2174,38 @@ fn run_gunyah(
     qcom_trusted_vm_id: Option<u16>,
     qcom_trusted_vm_pas_id: Option<u32>,
     cfg: Config,
-    components: VmComponents,
+    mut components: VmComponents,
 ) -> Result<ExitState> {
     use devices::GunyahIrqChip;
     use hypervisor::gunyah::Gunyah;
     use hypervisor::gunyah::GunyahVcpu;
     use hypervisor::gunyah::GunyahVm;
+
+    // Raise RLIMIT_MEMLOCK early so reservation can mlock.
+    let new_rlimit = libc::rlimit {
+        rlim_cur: libc::RLIM_INFINITY,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    unsafe { libc::setrlimit(libc::RLIMIT_MEMLOCK, &new_rlimit) };
+
+    // If max_4k_pages is set, reserve huge pages: allocate full size, pre-fault,
+    // count results, ftruncate to effective size, and hold pages mlocked.
+    // The reservation prevents other processes from consuming the contiguous pages
+    // between now and when create_guest_memory pre-faults the real guest memory.
+    let reservation = if cfg.protection_type.isolates_memory() && cfg.max_4k_pages.is_some() {
+        let (effective, res) = reserve_huge_pages(components.memory_size, cfg.max_4k_pages);
+        if effective < components.memory_size {
+            log::info!(
+                "Reducing guest memory from {} MB to {} MB based on huge page reservation",
+                components.memory_size / (1024 * 1024),
+                effective / (1024 * 1024),
+            );
+            components.memory_size = effective;
+        }
+        res
+    } else {
+        None
+    };
 
     let device_path = device_path.unwrap_or(Path::new(GUNYAH_PATH));
     let gunyah = Gunyah::new_with_path(device_path)
@@ -1958,7 +2213,7 @@ fn run_gunyah(
 
     let arch_memory_layout =
         Arch::arch_memory_layout(&components).context("failed to create arch memory layout")?;
-    let guest_mem = create_guest_memory(&cfg, &components, &arch_memory_layout, &gunyah)?;
+    let guest_mem = create_guest_memory(&cfg, &components, &arch_memory_layout, &gunyah, reservation)?;
 
     #[cfg(feature = "swap")]
     let swap_controller = if let Some(swap_dir) = cfg.swap_dir.as_ref() {
@@ -2045,6 +2300,22 @@ fn get_default_hypervisor() -> Option<HypervisorKind> {
 
 pub fn run_config(cfg: Config) -> Result<ExitState> {
     let components = setup_vm_components(&cfg)?;
+
+    // For protected VMs, enable THP so the Gunyah hypervisor receives
+    // contiguous 2MB donations instead of individual 4K pages. This reduces
+    // stage-2 page table entries ~512x, avoiding partition heap exhaustion.
+    // Vendor kernels typically disable all THP knobs; override them here.
+    if cfg.protection_type.isolates_memory() {
+        for (path, val) in [
+            ("/sys/kernel/mm/transparent_hugepage/enabled", "madvise"),
+            ("/sys/kernel/mm/transparent_hugepage/defrag", "madvise"),
+            ("/sys/kernel/mm/transparent_hugepage/shmem_enabled", "advise"),
+        ] {
+            if let Err(e) = std::fs::write(path, val) {
+                warn!("failed to write {} to {}: {}", val, path, e);
+            }
+        }
+    }
 
     let hypervisor = cfg
         .hypervisor

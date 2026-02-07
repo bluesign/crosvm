@@ -259,10 +259,11 @@ fn build(
                 .expect("failed to clone wait context ctrl channel"),
         ) {
             Ok(c) => {
+                error!("successfully opened display backend: {:?}", display_backend);
                 display_opt = Some(c);
                 break;
             }
-            Err(e) => error!("failed to open display: {}", e),
+            Err(e) => error!("failed to open display backend {:?}: {}", display_backend, e),
         };
     }
 
@@ -713,6 +714,10 @@ impl Frontend {
                 queue.add_used(ret_desc.desc_chain, ret_desc.len);
                 signal_used = true;
             }
+            // Dispatch pending display/input events between GPU commands to reduce
+            // input latency. Without this, key releases can be delayed by seconds
+            // while multiple ResourceFlush commands are processed back-to-back.
+            self.process_display();
         }
 
         signal_used
@@ -1039,6 +1044,11 @@ impl Worker {
                 .context("failed to import event device")?;
         }
 
+        // Start the dedicated X11 input thread to decouple input processing
+        // from GPU rendering. This prevents key release delays caused by
+        // XShmPutImage blocking the event loop during framebuffer transfer.
+        virtio_gpu.display().borrow_mut().start_input_thread();
+
         Ok(Worker {
             request_receiver,
             response_sender,
@@ -1354,6 +1364,20 @@ impl Worker {
                 signal_used_ctrl = true;
             }
 
+            // Dispatch any display/input events that arrived during GPU command processing.
+            // ResourceFlush (transfer_read) can block for significant time on large framebuffers,
+            // causing input event delivery delays (e.g. key releases arrive late → unwanted repeat).
+            match self.state.process_display() {
+                ProcessDisplayResult::CloseRequested => {
+                    let _ = self.exit_evt_wrtube.send::<VmEventType>(&VmEventType::Exit);
+                }
+                ProcessDisplayResult::Error(_e) => {
+                    base::error!("Display processing failed, disabling display event handler.");
+                    event_manager.delete(WorkerToken::Display);
+                }
+                ProcessDisplayResult::Success => (),
+            };
+
             // Process the entire control queue before the resource bridge in case a resource is
             // created or destroyed by the control queue. Processing the resource bridge first may
             // lead to a race condition.
@@ -1382,7 +1406,7 @@ impl Worker {
 ///
 /// Several instances of this enum are used in an ordered list to give the gpu device many backends
 /// to use as fallbacks in case some do not work.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub enum DisplayBackend {
     #[cfg(any(target_os = "android", target_os = "linux"))]
     /// Use the wayland backend with the given socket path if given.

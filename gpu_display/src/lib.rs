@@ -11,8 +11,10 @@ use std::time::Duration;
 
 use anyhow::anyhow;
 use anyhow::Context;
+use base::error;
 use base::AsRawDescriptor;
 use base::Error as BaseError;
+use base::RawDescriptor;
 use base::EventToken;
 use base::EventType;
 use base::VolatileSlice;
@@ -343,6 +345,10 @@ trait DisplayT: AsRawDescriptor {
 
     /// Releases a previously created surface.
     fn release_surface(&mut self, _surface_id: u32) {}
+
+    /// Starts a dedicated input thread for processing input events.
+    /// Only implemented by X11 and Android backends; other backends are no-ops.
+    fn start_input_thread(&mut self, _keyboard_fd: RawDescriptor, _touchscreen_fd: RawDescriptor, _mouse_fd: RawDescriptor) {}
 }
 
 pub trait GpuDisplayExt {
@@ -592,6 +598,7 @@ impl GpuDisplay {
         )?;
 
         self.next_id += 1;
+        error!("create_surface: created surface_id={} surf_type={:?}", new_surface_id, surf_type);
         self.surfaces.insert(new_surface_id, new_surface);
         Ok(new_surface_id)
     }
@@ -604,8 +611,18 @@ impl GpuDisplay {
 
     /// Gets a reference to an unused framebuffer for the identified surface.
     pub fn framebuffer(&mut self, surface_id: u32) -> Option<GpuDisplayFramebuffer> {
-        let surface = self.surfaces.get_mut(&surface_id)?;
-        surface.framebuffer()
+        if !self.surfaces.contains_key(&surface_id) {
+            let keys: Vec<_> = self.surfaces.keys().collect();
+            error!("framebuffer: surface_id={} not found in surfaces (have {:?})",
+                surface_id, keys);
+            return None;
+        }
+        let surface = self.surfaces.get_mut(&surface_id).unwrap();
+        let fb = surface.framebuffer();
+        if fb.is_none() {
+            error!("framebuffer: surface.framebuffer() returned None for surface_id={}", surface_id);
+        }
+        fb
     }
 
     /// Gets a reference to an unused framebuffer for the identified surface.
@@ -727,5 +744,46 @@ impl GpuDisplay {
 
         surface.set_position(x, y);
         Ok(())
+    }
+
+    /// Starts a dedicated input thread for input processing.
+    /// Finds the keyboard, touchscreen, and mouse event devices, dup's their fds,
+    /// and passes them to the display backend's input thread.
+    pub fn start_input_thread(&mut self) {
+        let mut keyboard_fd: Option<RawDescriptor> = None;
+        let mut touchscreen_fd: Option<RawDescriptor> = None;
+        let mut mouse_fd: Option<RawDescriptor> = None;
+
+        for event_device in self.event_devices.values() {
+            match event_device.kind() {
+                EventDeviceKind::Keyboard => {
+                    keyboard_fd = Some(event_device.as_raw_descriptor());
+                }
+                EventDeviceKind::Touchscreen => {
+                    touchscreen_fd = Some(event_device.as_raw_descriptor());
+                }
+                EventDeviceKind::Mouse => {
+                    mouse_fd = Some(event_device.as_raw_descriptor());
+                }
+                _ => {}
+            }
+        }
+
+        if let (Some(kb_fd), Some(ts_fd)) = (keyboard_fd, touchscreen_fd) {
+            // Dup the fds so the input thread has its own copies
+            let kb_dup = unsafe { libc::dup(kb_fd) };
+            let ts_dup = unsafe { libc::dup(ts_fd) };
+            let mouse_dup = mouse_fd.map(|fd| unsafe { libc::dup(fd) }).unwrap_or(-1);
+            if kb_dup < 0 || ts_dup < 0 {
+                error!("Failed to dup event device fds for input thread");
+                if kb_dup >= 0 { unsafe { libc::close(kb_dup); } }
+                if ts_dup >= 0 { unsafe { libc::close(ts_dup); } }
+                if mouse_dup >= 0 { unsafe { libc::close(mouse_dup); } }
+                return;
+            }
+            self.inner.start_input_thread(kb_dup, ts_dup, mouse_dup);
+        } else {
+            error!("Cannot start input thread: missing keyboard or touchscreen event device");
+        }
     }
 }

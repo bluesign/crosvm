@@ -1473,6 +1473,7 @@ impl VmRequester {
             prepared: false,
         }
     }
+
 }
 
 impl SharedMemoryMapper for VmRequester {

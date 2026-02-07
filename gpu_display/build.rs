@@ -114,4 +114,12 @@ fn main() {
         }
         _ => {}
     }
+
+    // Link the Android display client static library when the feature is enabled
+    // and the stub is not being used.
+    if env::var("CARGO_FEATURE_ANDROID_DISPLAY").is_ok()
+        && env::var("CARGO_FEATURE_ANDROID_DISPLAY_STUB").is_err()
+    {
+        println!("cargo:rustc-link-lib=static=crosvm_android_display_client");
+    }
 }

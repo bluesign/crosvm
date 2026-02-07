@@ -685,6 +685,7 @@ pub struct Config {
     pub log_file: Option<String>,
     #[cfg(windows)]
     pub logs_directory: Option<String>,
+    pub max_4k_pages: Option<u64>,
     #[cfg(all(feature = "media", feature = "video-decoder"))]
     pub media_decoder: Vec<VideoDeviceConfig>,
     pub memory: Option<u64>,
@@ -929,6 +930,7 @@ impl Default for Config {
             logs_directory: None,
             #[cfg(any(target_os = "android", target_os = "linux"))]
             boost_uclamp: false,
+            max_4k_pages: None,
             #[cfg(all(feature = "media", feature = "video-decoder"))]
             media_decoder: Default::default(),
             memory: None,

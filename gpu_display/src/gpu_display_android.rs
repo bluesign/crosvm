@@ -127,6 +127,13 @@ extern "C" {
         _surface: *mut AndroidDisplaySurface,
         ahb_info: *const AHardwareBufferInfo,
     );
+
+    fn android_display_start_input(
+        ctx: *mut AndroidDisplayContext,
+        keyboard_fd: i32,
+        touchscreen_fd: i32,
+        mouse_fd: i32,
+    );
 }
 
 unsafe extern "C" fn error_callback(message: *const c_char) {
@@ -348,6 +355,13 @@ impl DisplayT for DisplayAndroid {
             .write()
             .expect("failed to get a lock");
         ahbs.remove(&import_id);
+    }
+
+    fn start_input_thread(&mut self, keyboard_fd: RawDescriptor, touchscreen_fd: RawDescriptor, mouse_fd: RawDescriptor) {
+        // SAFETY: context is a valid opaque handle, fds are valid dup'd descriptors.
+        unsafe {
+            android_display_start_input(self.context.0.as_ptr(), keyboard_fd, touchscreen_fd, mouse_fd);
+        }
     }
 }
 

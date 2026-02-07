@@ -77,3 +77,13 @@ extern "C" fn android_display_flip_to(
 ) {
     unimplemented!();
 }
+
+#[no_mangle]
+extern "C" fn android_display_start_input(
+    _ctx: *mut AndroidDisplayContext,
+    _keyboard_fd: i32,
+    _touchscreen_fd: i32,
+    _mouse_fd: i32,
+) {
+    unimplemented!();
+}

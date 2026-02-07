@@ -67,6 +67,21 @@ type AaudioFormatT = i32;
 type AaudioResultT = i32;
 const AAUDIO_OK: AaudioResultT = 0;
 
+// AAudio format constants
+const AAUDIO_FORMAT_PCM_I16: AaudioFormatT = 1;
+const AAUDIO_FORMAT_PCM_FLOAT: AaudioFormatT = 2;
+const AAUDIO_FORMAT_PCM_I24_PACKED: AaudioFormatT = 3;
+const AAUDIO_FORMAT_PCM_I32: AaudioFormatT = 4;
+
+fn sample_format_to_aaudio(format: SampleFormat) -> AaudioFormatT {
+    match format {
+        SampleFormat::U8 => AAUDIO_FORMAT_PCM_I16,     // no U8 in AAudio, upconvert
+        SampleFormat::S16LE => AAUDIO_FORMAT_PCM_I16,
+        SampleFormat::S24LE => AAUDIO_FORMAT_PCM_I24_PACKED,
+        SampleFormat::S32LE => AAUDIO_FORMAT_PCM_I32,
+    }
+}
+
 extern "C" {
     fn AAudio_createStreamBuilder(builder: *mut *mut AAudioStreamBuilder) -> AaudioResultT;
     fn AAudioStreamBuilder_delete(builder: *mut AAudioStreamBuilder) -> AaudioResultT;
@@ -188,7 +203,7 @@ impl AudioStream {
             }
             AAudioStreamBuilder_setDirection(builder, direction as u32);
             AAudioStreamBuilder_setBufferCapacityInFrames(builder, buffer_size as i32 * 2);
-            AAudioStreamBuilder_setFormat(builder, format as AaudioFormatT);
+            AAudioStreamBuilder_setFormat(builder, sample_format_to_aaudio(format));
             AAudioStreamBuilder_setSampleRate(builder, frame_rate as i32);
             AAudioStreamBuilder_setChannelCount(builder, num_channels as i32);
             if AAudioStreamBuilder_openStream(builder, &mut stream_ptr) != AAUDIO_OK {

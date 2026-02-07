@@ -384,6 +384,7 @@ impl GunyahVm {
             vcpu,
             id,
             run_mmap: Arc::new(run_mmap),
+            page_fault_streak: 0,
         })
     }
 
@@ -848,6 +849,8 @@ pub struct GunyahVcpu {
     vcpu: File,
     id: usize,
     run_mmap: Arc<MemoryMapping>,
+    /// Consecutive PAGE_FAULT exits without other exit types in between.
+    page_fault_streak: u32,
 }
 
 struct GunyahVcpuSignalHandle {
@@ -883,6 +886,7 @@ impl Vcpu for GunyahVcpu {
             vcpu,
             id: self.id,
             run_mmap: self.run_mmap.clone(),
+            page_fault_streak: 0,
         })
     }
 
@@ -891,6 +895,20 @@ impl Vcpu for GunyahVcpu {
     }
 
     fn run(&mut self) -> Result<VcpuExit> {
+        // If we're in a page-fault streak, sleep before re-entering the kernel's
+        // demand-page retry loop. This gives virtio devices, the other vCPU, and
+        // the memory subsystem time to make progress instead of burning CPU on
+        // the pin→EEXIST→unpin→retry cycle.
+        if self.page_fault_streak > 4 {
+            let delay_us: u64 = match self.page_fault_streak {
+                5..=20 => 1_000,       // 1ms
+                21..=100 => 10_000,    // 10ms
+                101..=500 => 50_000,   // 50ms
+                _ => 200_000,          // 200ms
+            };
+            std::thread::sleep(std::time::Duration::from_micros(delay_us));
+        }
+
         // SAFETY:
         // Safe because we know our file is a VCPU fd and we verify the return result.
         let ret = unsafe { ioctl(self, GH_VCPU_RUN) };
@@ -902,6 +920,46 @@ impl Vcpu for GunyahVcpu {
         // Safe because we know we mapped enough memory to hold the gh_vcpu_run struct
         // because the kernel told us how large it is.
         let run = unsafe { &mut *(self.run_mmap.as_ptr() as *mut gh_vcpu_run) };
+
+        // Handle PAGE_FAULT exits with exponential backoff.
+        // The Gunyah kernel driver retries demand paging in-kernel on -EAGAIN
+        // (when a gfn is already in the maple tree from a prior donation).
+        // When it finally gives up and returns to userspace, we get here.
+        // Sleeping prevents the vCPU from immediately re-entering the kernel's
+        // tight retry loop, which would otherwise consume 100% CPU while making
+        // no progress on pages stuck in the donate-but-not-mapped state.
+        if run.exit_reason == GH_VCPU_EXIT_PAGE_FAULT {
+            // page_fault.phys_addr overlays mmio.phys_addr (same offset in union).
+            // page_fault.attempt (i32) overlays mmio.data[0..4].
+            let pf_phys_addr = unsafe { run.__bindgen_anon_1.mmio.phys_addr };
+            let pf_attempt = i32::from_ne_bytes(
+                unsafe { run.__bindgen_anon_1.mmio.data[..4].try_into().unwrap() },
+            );
+
+            self.page_fault_streak += 1;
+            if self.page_fault_streak == 1
+                || self.page_fault_streak == 5
+                || self.page_fault_streak == 20
+                || self.page_fault_streak % 100 == 0
+            {
+                warn!(
+                    "vCPU {}: PAGE_FAULT streak {} gpa={:#x} err={}",
+                    self.id, self.page_fault_streak, pf_phys_addr, pf_attempt
+                );
+            }
+            std::thread::yield_now();
+            return Err(Error::new(libc::EAGAIN));
+        }
+
+        // Non-page-fault exit: the vCPU made progress. Reset streak.
+        if self.page_fault_streak > 0 {
+            info!(
+                "vCPU {}: PAGE_FAULT streak ended at {} (demand paging recovered)",
+                self.id, self.page_fault_streak
+            );
+            self.page_fault_streak = 0;
+        }
+
         match run.exit_reason {
             GH_VCPU_EXIT_MMIO => Ok(VcpuExit::Mmio),
             GH_VCPU_EXIT_STATUS => {

@@ -218,7 +218,10 @@ fn default_multitouchscreen_absinfo(
 
 fn default_multitouchscreen_events() -> BTreeMap<u16, virtio_input_bitmap> {
     let mut supported_events: BTreeMap<u16, virtio_input_bitmap> = BTreeMap::new();
-    supported_events.insert(EV_KEY, virtio_input_bitmap::from_bits(&[BTN_TOUCH]));
+    supported_events.insert(
+        EV_KEY,
+        virtio_input_bitmap::from_bits(&[BTN_TOUCH, BTN_RIGHT, BTN_MIDDLE]),
+    );
     supported_events.insert(
         EV_ABS,
         virtio_input_bitmap::from_bits(&[
