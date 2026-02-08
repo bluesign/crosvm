@@ -7,6 +7,8 @@
 
 use std::collections::BTreeMap;
 use std::io::Error as IoError;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::anyhow;
@@ -40,6 +42,8 @@ mod gpu_display_stub;
 mod gpu_display_win;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 mod gpu_display_wl;
+#[cfg(feature = "rdp_display")]
+mod gpu_display_rdp;
 #[cfg(feature = "x")]
 mod gpu_display_x;
 #[cfg(any(windows, feature = "x"))]
@@ -349,6 +353,16 @@ trait DisplayT: AsRawDescriptor {
     /// Starts a dedicated input thread for processing input events.
     /// Only implemented by X11 and Android backends; other backends are no-ops.
     fn start_input_thread(&mut self, _keyboard_fd: RawDescriptor, _touchscreen_fd: RawDescriptor, _mouse_fd: RawDescriptor) {}
+
+    /// Provides the display backend with a flag to signal display configuration changes.
+    /// When set to `true`, the virtio-gpu device will notify the guest that display info changed.
+    fn set_scanout_updated_event(&mut self, _event: Arc<AtomicBool>) {}
+
+    /// Returns a pending display size change requested by the display backend (e.g. from an RDP
+    /// client resize), or None if no change is pending.
+    fn pending_display_size(&mut self) -> Option<(u32, u32)> {
+        None
+    }
 }
 
 pub trait GpuDisplayExt {
@@ -495,6 +509,37 @@ impl GpuDisplay {
             surfaces: Default::default(),
             wait_ctx,
         })
+    }
+
+    pub fn open_rdp(listen_addr: std::net::SocketAddr) -> GpuDisplayResult<GpuDisplay> {
+        let _ = listen_addr;
+        #[cfg(feature = "rdp_display")]
+        {
+            let display = gpu_display_rdp::DisplayRdp::new(listen_addr)?;
+
+            let wait_ctx = WaitContext::new()?;
+            wait_ctx.add(&display, DisplayEventToken::Display)?;
+
+            Ok(GpuDisplay {
+                inner: Box::new(display),
+                next_id: 1,
+                event_devices: Default::default(),
+                surfaces: Default::default(),
+                wait_ctx,
+            })
+        }
+        #[cfg(not(feature = "rdp_display"))]
+        Err(GpuDisplayError::Unsupported)
+    }
+
+    /// Provides the display backend with a flag to signal display configuration changes.
+    pub fn set_scanout_updated_event(&mut self, event: Arc<AtomicBool>) {
+        self.inner.set_scanout_updated_event(event);
+    }
+
+    /// Returns a pending display size change from the backend, if any.
+    pub fn pending_display_size(&mut self) -> Option<(u32, u32)> {
+        self.inner.pending_display_size()
     }
 
     // Leaves the `GpuDisplay` in a undefined state.

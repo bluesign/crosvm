@@ -1701,6 +1701,11 @@ pub struct RunCommand {
     /// Only available when crosvm is built with feature 'pvclock'.
     pub pvclock: Option<bool>,
 
+    #[cfg(feature = "rdp_display")]
+    #[argh(option, arg_name = "HOST:PORT")]
+    /// start an embedded RDP server on the given address for the VM display (e.g. 0.0.0.0:3389)
+    pub rdp_server: Option<std::net::SocketAddr>,
+
     #[argh(option, long = "restore", arg_name = "PATH")]
     /// path of the snapshot that is used to restore the VM on startup.
     pub restore: Option<PathBuf>,
@@ -2862,6 +2867,11 @@ impl TryFrom<RunCommand> for super::config::Config {
                         cfg.android_display_service = cmd.android_display_service;
                     }
                 }
+            }
+
+            #[cfg(feature = "rdp_display")]
+            {
+                cfg.rdp_server = cmd.rdp_server;
             }
 
             #[cfg(windows)]

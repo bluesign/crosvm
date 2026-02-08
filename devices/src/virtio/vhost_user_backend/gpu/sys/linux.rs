@@ -53,6 +53,7 @@ async fn run_display(
                 break;
             }
             ProcessDisplayResult::CloseRequested => break,
+            ProcessDisplayResult::DisplayConfigChanged => {}
             ProcessDisplayResult::Success => {}
         }
     }

@@ -1352,6 +1352,9 @@ impl Worker {
                         base::error!("Display processing failed, disabling display event handler.");
                         event_manager.delete(WorkerToken::Display);
                     }
+                    ProcessDisplayResult::DisplayConfigChanged => {
+                        needs_config_interrupt = true;
+                    }
                     ProcessDisplayResult::Success => (),
                 };
             }
@@ -1374,6 +1377,9 @@ impl Worker {
                 ProcessDisplayResult::Error(_e) => {
                     base::error!("Display processing failed, disabling display event handler.");
                     event_manager.delete(WorkerToken::Display);
+                }
+                ProcessDisplayResult::DisplayConfigChanged => {
+                    needs_config_interrupt = true;
                 }
                 ProcessDisplayResult::Success => (),
             };
@@ -1425,6 +1431,9 @@ pub enum DisplayBackend {
     /// using the name given here. The entity holding the surface is expected to locate the service
     /// via this name, and pass the surface to it.
     Android(String),
+    #[cfg(feature = "rdp_display")]
+    /// Start an embedded RDP server listening on the given address.
+    Rdp(std::net::SocketAddr),
 }
 
 impl DisplayBackend {
@@ -1454,6 +1463,8 @@ impl DisplayBackend {
             },
             #[cfg(feature = "android_display")]
             DisplayBackend::Android(service_name) => GpuDisplay::open_android(service_name),
+            #[cfg(feature = "rdp_display")]
+            DisplayBackend::Rdp(addr) => GpuDisplay::open_rdp(*addr),
         }
     }
 }

@@ -727,6 +727,8 @@ pub struct Config {
     pub pvclock: bool,
     /// Must be `Some` iff `protection_type == ProtectionType::UnprotectedWithFirmware`.
     pub pvm_fw: Option<PathBuf>,
+    #[cfg(feature = "rdp_display")]
+    pub rdp_server: Option<std::net::SocketAddr>,
     pub restore_path: Option<PathBuf>,
     pub rng: bool,
     pub rt_cpus: CpuSet,
@@ -967,6 +969,8 @@ impl Default for Config {
             #[cfg(feature = "pvclock")]
             pvclock: false,
             pvm_fw: None,
+            #[cfg(feature = "rdp_display")]
+            rdp_server: None,
             restore_path: None,
             rng: true,
             rt_cpus: Default::default(),

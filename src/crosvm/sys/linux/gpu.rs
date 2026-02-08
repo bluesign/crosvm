@@ -134,6 +134,11 @@ pub fn create_gpu_device(
         display_backends.insert(0, virtio::DisplayBackend::Android(service_name.to_string()));
     }
 
+    #[cfg(feature = "rdp_display")]
+    if let Some(addr) = cfg.rdp_server {
+        display_backends.insert(0, virtio::DisplayBackend::Rdp(addr));
+    }
+
     // Use the unnamed socket for GPU display screens.
     if let Some(socket_path) = cfg.wayland_socket_paths.get("") {
         display_backends.insert(

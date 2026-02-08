@@ -596,13 +596,15 @@ fn sglist_to_rutabaga_iovecs(
 pub enum ProcessDisplayResult {
     Success,
     CloseRequested,
+    /// Display configuration changed (e.g. resolution), guest should be notified.
+    DisplayConfigChanged,
     Error(GpuDisplayError),
 }
 
 impl VirtioGpu {
     /// Creates a new instance of the VirtioGpu state tracker.
     pub fn new(
-        display: GpuDisplay,
+        mut display: GpuDisplay,
         display_params: Vec<GpuDisplayParameters>,
         display_event: Arc<AtomicBool>,
         rutabaga: Rutabaga,
@@ -612,6 +614,9 @@ impl VirtioGpu {
         udmabuf: bool,
         snapshot_scratch_directory: Option<PathBuf>,
     ) -> Option<VirtioGpu> {
+        // Give the display backend a handle to signal display config changes.
+        display.set_scanout_updated_event(display_event.clone());
+
         let mut udmabuf_driver = None;
         if udmabuf {
             udmabuf_driver = Some(
@@ -783,6 +788,20 @@ impl VirtioGpu {
             }
         }
 
+        // Check if the display backend has a pending resolution change (e.g. from RDP client).
+        let mut config_changed = false;
+        if let Some((width, height)) = display.pending_display_size() {
+            // Update the first scanout's dimensions so GET_DISPLAY_INFO returns the new size.
+            if let Some(scanout) = self.scanouts.get_mut(&0) {
+                if scanout.width != width || scanout.height != height {
+                    scanout.width = width;
+                    scanout.height = height;
+                    self.scanouts_updated.store(true, Ordering::Relaxed);
+                    config_changed = true;
+                }
+            }
+        }
+
         for scanout in self.scanouts.values() {
             let close_requested = scanout
                 .surface_id
@@ -794,7 +813,11 @@ impl VirtioGpu {
             }
         }
 
-        ProcessDisplayResult::Success
+        if config_changed {
+            ProcessDisplayResult::DisplayConfigChanged
+        } else {
+            ProcessDisplayResult::Success
+        }
     }
 
     /// Sets the given resource id as the source of scanout to the display.

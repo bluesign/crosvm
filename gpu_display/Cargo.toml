@@ -15,6 +15,7 @@ android_display = []
 # Android display backend on a non-Android target
 android_display_stub = []
 gfxstream_display = []
+rdp_display = ["ironrdp-server", "ironrdp-displaycontrol", "dep:tokio", "dep:bytes", "dep:async-trait"]
 
 [dependencies]
 anyhow = { workspace = true }
@@ -36,6 +37,11 @@ euclid = { version = "0.22", optional = true }
 smallvec = { version = "1", optional = true }
 sync = { workspace = true }
 rutabaga_gfx = { workspace = true }
+async-trait = { version = "0.1", optional = true }
+ironrdp-displaycontrol = { version = "0.5", optional = true }
+ironrdp-server = { version = "0.10", optional = true }
+tokio = { workspace = true, optional = true }
+bytes = { version = "1", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 cros_tracing = { workspace = true }

@@ -318,6 +318,9 @@ android_display = ["devices/android_display"]
 # Android display backend on a non-Android target
 android_display_stub = ["devices/android_display_stub"]
 
+## Enables the RDP server display backend, allowing RDP clients to connect and view/control the VM.
+rdp_display = ["devices/rdp_display"]
+
 #! ### Video features
 #!
 #! See [Video Device](https://crosvm.dev/book/devices/video.html) for more information.
