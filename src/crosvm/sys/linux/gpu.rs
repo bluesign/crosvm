@@ -139,7 +139,8 @@ pub fn create_gpu_device(
         display_backends.insert(0, virtio::DisplayBackend::Rdp(addr));
     }
 
-    // Use the unnamed socket for GPU display screens.
+    // Use the unnamed socket for GPU display screens (not available on Android).
+    #[cfg(target_os = "linux")]
     if let Some(socket_path) = cfg.wayland_socket_paths.get("") {
         display_backends.insert(
             0,

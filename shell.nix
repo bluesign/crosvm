@@ -172,7 +172,9 @@ let
         -Dtests=false \
         -Dfuzzer=false \
         -Dtracing=none \
-        -Dvenus=false \
+        -Dvenus=true \
+        -Dvulkan-dload=true \
+        -Drender-server-worker=thread \
         -Dcheck-gl-errors=false
       ninja -C build
     '';

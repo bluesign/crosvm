@@ -227,6 +227,7 @@ pub fn run_gpu_device(opts: Options) -> anyhow::Result<()> {
         virtio::DisplayBackend::X(x_display),
         virtio::DisplayBackend::Stub,
     ];
+    #[cfg(target_os = "linux")]
     if let Some(p) = channels.get("") {
         display_backends.insert(0, virtio::DisplayBackend::Wayland(Some(p.to_owned())));
     }

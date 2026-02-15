@@ -315,15 +315,17 @@ impl DisplayT for DisplayRdp {
             return Err(GpuDisplayError::Unsupported);
         }
 
-        // Check if the RDP client requested a resolution change.
-        let (width, height) = {
+        // Always use the GPU-configured size.
+        let (width, height) = display_params.get_virtual_display_size();
+
+        // Sync shared state so RdpDisplayHandler::size() reports the correct dimensions.
+        {
             let mut state = self.shared_state.lock().unwrap();
-            if let Some((w, h)) = state.requested_resolution.take() {
-                (w, h)
-            } else {
-                display_params.get_virtual_display_size()
-            }
-        };
+            state.width = width;
+            state.height = height;
+            state.stride = width * 4;
+            state.framebuffer.resize((width * height * 4) as usize, 0);
+        }
 
         Ok(Box::new(RdpSurface {
             width,
@@ -590,6 +592,15 @@ async fn run_rdp_server(
         .with_input_handler(handler)
         .with_display_handler(display)
         .build();
+
+    // Set empty credentials so the no-security credential check passes.
+    // Without this, the acceptor's creds is None and every connection is
+    // rejected with "invalid credentials" / ServerDeniedConnection (0x204).
+    server.set_credentials(Some(ironrdp_server::Credentials {
+        username: String::new(),
+        password: String::new(),
+        domain: None,
+    }));
 
     info!("RDP server listening on {}", listen_addr);
     server.run().await?;

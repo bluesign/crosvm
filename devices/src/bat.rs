@@ -17,6 +17,8 @@ use base::AsRawDescriptor;
 use base::Event;
 use base::EventToken;
 use base::RawDescriptor;
+use base::Timer;
+use base::TimerTrait;
 use base::Tube;
 use base::WaitContext;
 use base::WorkerThread;
@@ -193,8 +195,10 @@ const BATTERY_STATUS_VAL_UNKNOWN: u32 = 0;
 const BATTERY_STATUS_VAL_CHARGING: u32 = 1;
 const BATTERY_STATUS_VAL_DISCHARGING: u32 = 2;
 const BATTERY_STATUS_VAL_NOT_CHARGING: u32 = 3;
+const BATTERY_STATUS_VAL_FULL: u32 = 4;
 
 /// Goldfish Battery health
+const BATTERY_HEALTH_VAL_GOOD: u32 = 2;
 const BATTERY_HEALTH_VAL_UNKNOWN: u32 = 0;
 
 // Goldfish ac online status
@@ -206,6 +210,41 @@ pub(crate) enum Token {
     Resample,
     Kill,
     Monitor,
+    SysfsTimer,
+}
+
+const SYSFS_BATTERY_CAPACITY: &str = "/sys/class/power_supply/battery/capacity";
+const SYSFS_BATTERY_STATUS: &str = "/sys/class/power_supply/battery/status";
+const SYSFS_POLL_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Read Android sysfs battery files and update goldfish battery state.
+/// Returns true if any interrupt bits changed (caller should inject IRQ).
+fn read_android_sysfs_battery(state: &mut GoldfishBatteryState) -> bool {
+    let capacity = match std::fs::read_to_string(SYSFS_BATTERY_CAPACITY) {
+        Ok(s) => s.trim().parse::<u32>().unwrap_or(50).min(100),
+        Err(_) => return false,
+    };
+
+    let status_str = match std::fs::read_to_string(SYSFS_BATTERY_STATUS) {
+        Ok(s) => s.trim().to_lowercase(),
+        Err(_) => return false,
+    };
+
+    let (battery_status, ac_online) = match status_str.as_str() {
+        "charging" => (BATTERY_STATUS_VAL_CHARGING, 1u32),
+        "discharging" => (BATTERY_STATUS_VAL_DISCHARGING, 0u32),
+        "not charging" => (BATTERY_STATUS_VAL_NOT_CHARGING, 1u32),
+        "full" => (BATTERY_STATUS_VAL_FULL, 1u32),
+        _ => (BATTERY_STATUS_VAL_UNKNOWN, 0u32),
+    };
+
+    let mut inject_irq = state.set_capacity(capacity);
+    inject_irq |= state.set_status(battery_status);
+    inject_irq |= state.set_ac_online(ac_online);
+    inject_irq |= state.set_present(1);
+    inject_irq |= state.set_health(BATTERY_HEALTH_VAL_GOOD);
+
+    inject_irq
 }
 
 fn command_monitor(
@@ -243,6 +282,41 @@ fn command_monitor(
             }
         },
         None => None,
+    };
+
+    // If no power_monitor (e.g. Android), set up sysfs polling timer
+    let mut sysfs_timer = if power_monitor.is_none()
+        && std::path::Path::new(SYSFS_BATTERY_CAPACITY).exists()
+    {
+        match Timer::new() {
+            Ok(mut timer) => {
+                if let Err(e) = timer.reset_repeating(SYSFS_POLL_INTERVAL) {
+                    error!("failed to set sysfs battery timer: {}", e);
+                    None
+                } else {
+                    match wait_ctx.add(&timer, Token::SysfsTimer) {
+                        Ok(()) => {
+                            // Do an initial read right away
+                            let mut bat_state = state.lock();
+                            if read_android_sysfs_battery(&mut bat_state) {
+                                let _ = irq_evt.trigger();
+                            }
+                            Some(timer)
+                        }
+                        Err(e) => {
+                            error!("failed to add sysfs timer to poll context: {}", e);
+                            None
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                error!("failed to create sysfs battery timer: {}", e);
+                None
+            }
+        }
+    } else {
+        None
     };
 
     'poll: loop {
@@ -341,6 +415,16 @@ fn command_monitor(
                     *init_state.lock() = BatInitializationState::Done;
 
                     if inject_irq {
+                        let _ = irq_evt.trigger();
+                    }
+                }
+
+                Token::SysfsTimer => {
+                    if let Some(ref mut timer) = sysfs_timer {
+                        let _ = timer.mark_waited();
+                    }
+                    let mut bat_state = state.lock();
+                    if read_android_sysfs_battery(&mut bat_state) {
                         let _ = irq_evt.trigger();
                     }
                 }

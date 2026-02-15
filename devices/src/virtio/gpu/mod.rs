@@ -1414,7 +1414,7 @@ impl Worker {
 /// to use as fallbacks in case some do not work.
 #[derive(Clone, Debug)]
 pub enum DisplayBackend {
-    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[cfg(target_os = "linux")]
     /// Use the wayland backend with the given socket path if given.
     Wayland(Option<PathBuf>),
     #[cfg(any(target_os = "android", target_os = "linux"))]
@@ -1443,7 +1443,7 @@ impl DisplayBackend {
         #[cfg(windows)] gpu_display_wait_descriptor_ctrl: SendTube,
     ) -> std::result::Result<GpuDisplay, GpuDisplayError> {
         match self {
-            #[cfg(any(target_os = "android", target_os = "linux"))]
+            #[cfg(target_os = "linux")]
             DisplayBackend::Wayland(path) => GpuDisplay::open_wayland(path.as_ref()),
             #[cfg(any(target_os = "android", target_os = "linux"))]
             DisplayBackend::X(display) => GpuDisplay::open_x(display.as_deref()),

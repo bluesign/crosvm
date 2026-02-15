@@ -40,7 +40,7 @@ mod gpu_display_android_stub;
 mod gpu_display_stub;
 #[cfg(windows)]
 mod gpu_display_win;
-#[cfg(any(target_os = "android", target_os = "linux"))]
+#[cfg(target_os = "linux")]
 mod gpu_display_wl;
 #[cfg(feature = "rdp_display")]
 mod gpu_display_rdp;

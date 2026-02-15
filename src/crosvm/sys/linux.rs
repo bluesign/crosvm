@@ -2301,21 +2301,8 @@ fn get_default_hypervisor() -> Option<HypervisorKind> {
 pub fn run_config(cfg: Config) -> Result<ExitState> {
     let components = setup_vm_components(&cfg)?;
 
-    // For protected VMs, enable THP so the Gunyah hypervisor receives
-    // contiguous 2MB donations instead of individual 4K pages. This reduces
-    // stage-2 page table entries ~512x, avoiding partition heap exhaustion.
-    // Vendor kernels typically disable all THP knobs; override them here.
-    if cfg.protection_type.isolates_memory() {
-        for (path, val) in [
-            ("/sys/kernel/mm/transparent_hugepage/enabled", "madvise"),
-            ("/sys/kernel/mm/transparent_hugepage/defrag", "madvise"),
-            ("/sys/kernel/mm/transparent_hugepage/shmem_enabled", "advise"),
-        ] {
-            if let Err(e) = std::fs::write(path, val) {
-                warn!("failed to write {} to {}: {}", val, path, e);
-            }
-        }
-    }
+    // THP sysfs knobs (enabled/defrag/shmem_enabled) are now set in the
+    // launch script before crosvm starts, so they take effect earlier.
 
     let hypervisor = cfg
         .hypervisor

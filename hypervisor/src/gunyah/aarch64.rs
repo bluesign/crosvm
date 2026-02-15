@@ -8,6 +8,7 @@ use aarch64_sys_reg::AArch64SysRegId;
 use anyhow::bail;
 use anyhow::Context;
 use base::error;
+use base::info;
 use base::Error;
 use base::MappedRegion;
 use base::Result;

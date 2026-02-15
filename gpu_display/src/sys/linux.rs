@@ -8,6 +8,7 @@ use base::AsRawDescriptor;
 use base::RawDescriptor;
 use base::WaitContext;
 
+#[cfg(target_os = "linux")]
 use crate::gpu_display_wl::DisplayWl;
 use crate::DisplayEventToken;
 use crate::DisplayT;
@@ -44,10 +45,12 @@ impl GpuDisplayExt for GpuDisplay {
 
 pub trait UnixGpuDisplayExt {
     /// Opens a fresh connection to the compositor.
+    #[cfg(target_os = "linux")]
     fn open_wayland<P: AsRef<Path>>(wayland_path: Option<P>) -> GpuDisplayResult<GpuDisplay>;
 }
 
 impl UnixGpuDisplayExt for GpuDisplay {
+    #[cfg(target_os = "linux")]
     fn open_wayland<P: AsRef<Path>>(wayland_path: Option<P>) -> GpuDisplayResult<GpuDisplay> {
         let display = match wayland_path {
             Some(s) => DisplayWl::new(Some(s.as_ref()))?,

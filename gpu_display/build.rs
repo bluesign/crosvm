@@ -109,7 +109,7 @@ fn main() {
     }
 
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref().unwrap() {
-        "linux" | "android" => {
+        "linux" => {
             build_wayland();
         }
         _ => {}

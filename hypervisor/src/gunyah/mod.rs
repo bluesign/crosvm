@@ -248,6 +248,7 @@ impl GunyahVm {
         // SAFETY:
         // Safe because we verify that ret is valid and we own the fd.
         let vm_descriptor = unsafe { SafeDescriptor::from_raw_descriptor(ret) };
+        let mut first_lend = true;
         for region in guest_mem.regions() {
             let lend = if cfg.protection_type.isolates_memory() {
                 match region.options.purpose {
@@ -263,6 +264,9 @@ impl GunyahVm {
                 false
             };
             if let Some(file_backed) = &region.options.file_backed {
+                info!("region[{}] purpose={:?} guest_addr=0x{:x} size=0x{:x} -> map_cma_region (lend={})",
+                    region.index, region.options.purpose, region.guest_addr.offset(),
+                    region.size, lend);
                 map_cma_region(
                     &vm_descriptor,
                     region.index as MemSlot,
@@ -273,31 +277,35 @@ impl GunyahVm {
                     region.size.try_into().unwrap(),
                     region.shm_offset,
                 )?;
-            } else if lend {
-                // SAFETY:
-                // Safe because the guest regions are guarnteed not to overlap.
-                unsafe {
-                    android_lend_user_memory_region(
-                        &vm_descriptor,
-                        region.index as MemSlot,
-                        false,
-                        region.guest_addr.offset(),
-                        region.size.try_into().unwrap(),
-                        region.host_addr as *mut u8,
-                    )?;
-                }
             } else {
-                // SAFETY:
-                // Safe because the guest regions are guarnteed not to overlap.
-                unsafe {
-                    set_user_memory_region(
-                        &vm_descriptor,
-                        region.index as MemSlot,
-                        false,
-                        region.guest_addr.offset(),
-                        region.size.try_into().unwrap(),
-                        region.host_addr as *mut u8,
-                    )?;
+                if lend {
+                    info!("region[{}] purpose={:?} guest_addr=0x{:x} size=0x{:x} -> android_lend",
+                        region.index, region.options.purpose, region.guest_addr.offset(),
+                        region.size);
+                    unsafe {
+                        android_lend_user_memory_region(
+                            &vm_descriptor,
+                            region.index as MemSlot,
+                            false,
+                            region.guest_addr.offset(),
+                            region.size.try_into().unwrap(),
+                            region.host_addr as *mut u8,
+                        )?;
+                    }
+                } else {
+                    info!("region[{}] purpose={:?} guest_addr=0x{:x} size=0x{:x} -> set_user_memory_region",
+                        region.index, region.options.purpose, region.guest_addr.offset(),
+                        region.size);
+                    unsafe {
+                        set_user_memory_region(
+                            &vm_descriptor,
+                            region.index as MemSlot,
+                            false,
+                            region.guest_addr.offset(),
+                            region.size.try_into().unwrap(),
+                            region.host_addr as *mut u8,
+                        )?;
+                    }
                 }
             }
         }

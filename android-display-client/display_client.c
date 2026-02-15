@@ -17,6 +17,7 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -120,8 +121,10 @@ struct virtio_input_event {
 typedef void (*ErrorCallback)(const char *message);
 
 struct AndroidDisplayContext {
-    int socket_fd;        /* display commands socket */
-    int input_socket_fd;  /* dedicated input events socket */
+    int listen_fd;        /* display listening socket */
+    int socket_fd;        /* display client connection (accepted) */
+    int input_listen_fd;  /* input listening socket */
+    int input_socket_fd;  /* input client connection (accepted) */
     char service_name[64];
     ErrorCallback error_cb;
     pthread_t input_thread;
@@ -312,6 +315,8 @@ static void *input_thread_func(void *arg) {
 
         switch (hdr.type) {
         case MSG_KEY_EVENT: {
+            LOGI("Input: KEY code=%u down=%u -> kb_fd=%d\n",
+                 payload.key.linux_keycode, payload.key.is_down, ctx->keyboard_fd);
             struct virtio_input_event ev = {
                 .type = EV_KEY,
                 .code = (uint16_t)payload.key.linux_keycode,
@@ -321,6 +326,9 @@ static void *input_thread_func(void *arg) {
             break;
         }
         case MSG_TOUCH_EVENT: {
+            LOGI("Input: TOUCH action=%u x=%d y=%d slot=%u -> ts_fd=%d\n",
+                 payload.touch.action, payload.touch.x, payload.touch.y,
+                 payload.touch.slot, ctx->touchscreen_fd);
             uint32_t slot = payload.touch.slot;
             if (slot >= MAX_TOUCH_SLOTS) break;
 
@@ -398,6 +406,9 @@ static void *input_thread_func(void *arg) {
             break;
         }
         case MSG_MOUSE_EVENT: {
+            LOGI("Input: MOUSE type=%u code=%u val=%d -> mouse_fd=%d\n",
+                 payload.mouse.type, payload.mouse.code, payload.mouse.value,
+                 ctx->mouse_fd);
             if (ctx->mouse_fd < 0) break;
             struct virtio_input_event ev = {
                 .type = (uint16_t)payload.mouse.type,
@@ -420,7 +431,8 @@ out:
 
 /* ---- Connection helpers ---- */
 
-static int connect_abstract_socket(const char *socket_name, int max_attempts) {
+/* Create a listening abstract Unix domain socket. Returns listen fd or -1. */
+static int create_listen_socket(const char *socket_name) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) {
         LOGE("Failed to create socket: %s\n", strerror(errno));
@@ -435,22 +447,34 @@ static int connect_abstract_socket(const char *socket_name, int max_attempts) {
     socklen_t addr_len = offsetof(struct sockaddr_un, sun_path) + 1 +
                          strlen(addr.sun_path + 1);
 
-    LOGI("Connecting to abstract socket: %s\n", socket_name);
-
-    for (int attempt = 0; attempt < max_attempts; attempt++) {
-        if (connect(fd, (struct sockaddr *)&addr, addr_len) == 0) {
-            LOGI("Connected to %s\n", socket_name);
-            return fd;
-        }
-        if (attempt < max_attempts - 1) {
-            LOGI("Connection attempt %d failed, retrying in 1s...\n", attempt + 1);
-            usleep(1000000);
-        }
+    if (bind(fd, (struct sockaddr *)&addr, addr_len) < 0) {
+        LOGE("Failed to bind %s: %s\n", socket_name, strerror(errno));
+        close(fd);
+        return -1;
     }
 
-    LOGE("Failed to connect to %s after %d attempts\n", socket_name, max_attempts);
-    close(fd);
-    return -1;
+    if (listen(fd, 1) < 0) {
+        LOGE("Failed to listen on %s: %s\n", socket_name, strerror(errno));
+        close(fd);
+        return -1;
+    }
+
+    LOGI("Listening on abstract socket: \\0%s\n", socket_name);
+    return fd;
+}
+
+/* Non-blocking accept on a listening socket. Returns client fd or -1. */
+static int try_accept(int listen_fd) {
+    if (listen_fd < 0) return -1;
+
+    /* Use poll with 0 timeout for non-blocking check */
+    struct pollfd pfd = { .fd = listen_fd, .events = POLLIN };
+    if (poll(&pfd, 1, 0) <= 0) return -1;
+
+    int client_fd = accept(listen_fd, NULL, NULL);
+    if (client_fd < 0) return -1;
+
+    return client_fd;
 }
 
 /* Forward declaration for reconnect */
@@ -465,7 +489,9 @@ struct AndroidDisplayContext *create_android_display_context(
     if (!ctx) return NULL;
 
     ctx->error_cb = error_callback;
+    ctx->listen_fd = -1;
     ctx->socket_fd = -1;
+    ctx->input_listen_fd = -1;
     ctx->input_socket_fd = -1;
     ctx->keyboard_fd = -1;
     ctx->touchscreen_fd = -1;
@@ -473,14 +499,28 @@ struct AndroidDisplayContext *create_android_display_context(
     snprintf(ctx->service_name, sizeof(ctx->service_name), "%s", name);
     atomic_store(&ctx->input_thread_running, false);
 
+    /* Create listening sockets — app will connect to us */
     char socket_name[128];
     snprintf(socket_name, sizeof(socket_name), "crosvm-display-%s", name);
-    ctx->socket_fd = connect_abstract_socket(socket_name, 30);
-    if (ctx->socket_fd < 0) {
+    ctx->listen_fd = create_listen_socket(socket_name);
+    if (ctx->listen_fd < 0) {
+        LOGE("Failed to create display listen socket\n");
         free(ctx);
         return NULL;
     }
 
+    char input_socket_name[128];
+    snprintf(input_socket_name, sizeof(input_socket_name),
+             "crosvm-display-%s-input", name);
+    ctx->input_listen_fd = create_listen_socket(input_socket_name);
+    if (ctx->input_listen_fd < 0) {
+        LOGE("Failed to create input listen socket\n");
+        close(ctx->listen_fd);
+        free(ctx);
+        return NULL;
+    }
+
+    LOGI("Display server ready, waiting for app to connect...\n");
     return ctx;
 }
 
@@ -497,8 +537,12 @@ void destroy_android_display_context(struct AndroidDisplayContext *ctx) {
 
     if (ctx->socket_fd >= 0)
         close(ctx->socket_fd);
+    if (ctx->listen_fd >= 0)
+        close(ctx->listen_fd);
     if (ctx->input_socket_fd >= 0)
         close(ctx->input_socket_fd);
+    if (ctx->input_listen_fd >= 0)
+        close(ctx->input_listen_fd);
     if (ctx->keyboard_fd >= 0)
         close(ctx->keyboard_fd);
     if (ctx->touchscreen_fd >= 0)
@@ -509,44 +553,40 @@ void destroy_android_display_context(struct AndroidDisplayContext *ctx) {
     free(ctx);
 }
 
-struct AndroidDisplaySurface *create_android_surface(
-    struct AndroidDisplayContext *ctx,
-    uint32_t width, uint32_t height, bool for_cursor)
+/* Try to create a surface on the connected app. Returns 0 on success, -1 on failure. */
+static int try_create_remote_surface(struct AndroidDisplayContext *ctx,
+                                      struct AndroidDisplaySurface *surface)
 {
-    if (!ctx || ctx->socket_fd < 0) return NULL;
+    if (ctx->socket_fd < 0) return -1;
 
-    /* Send CREATE_SURFACE */
     struct msg_create_surface payload = {
-        .width = width,
-        .height = height,
-        .for_cursor = for_cursor ? 1 : 0,
+        .width = surface->width,
+        .height = surface->height,
+        .for_cursor = surface->for_cursor ? 1 : 0,
     };
 
     if (send_header_and_payload(ctx->socket_fd, MSG_CREATE_SURFACE,
                                 &payload, sizeof(payload)) < 0) {
         LOGE("Failed to send CREATE_SURFACE\n");
-        return NULL;
+        return -1;
     }
 
-    /* Receive SURFACE_CREATED with shm fd */
     struct msg_header hdr;
     struct msg_surface_created resp;
     int shm_fd = -1;
 
     if (recv_msg_with_fd(ctx->socket_fd, &hdr, &resp, sizeof(resp), &shm_fd) < 0) {
         LOGE("Failed to receive SURFACE_CREATED\n");
-        return NULL;
+        return -1;
     }
 
     if (hdr.type != MSG_SURFACE_CREATED || shm_fd < 0) {
         LOGE("Unexpected response: type=0x%x shm_fd=%d\n", hdr.type, shm_fd);
         if (shm_fd >= 0) close(shm_fd);
-        return NULL;
+        return -1;
     }
 
-    uint32_t stride = resp.stride;
-    /* Double-buffered: 2 frames */
-    size_t frame_size = (size_t)stride * height * 4;
+    size_t frame_size = (size_t)resp.stride * surface->height * 4;
     size_t shm_size = frame_size * 2;
 
     void *shm_ptr = mmap(NULL, shm_size, PROT_READ | PROT_WRITE,
@@ -554,28 +594,71 @@ struct AndroidDisplaySurface *create_android_surface(
     if (shm_ptr == MAP_FAILED) {
         LOGE("Failed to mmap shm: %s\n", strerror(errno));
         close(shm_fd);
-        return NULL;
+        return -1;
     }
 
-    struct AndroidDisplaySurface *surface = calloc(1, sizeof(*surface));
-    if (!surface) {
-        munmap(shm_ptr, shm_size);
-        close(shm_fd);
-        return NULL;
+    /* If we had a local buffer, copy current frame and free it */
+    if (surface->shm_ptr && surface->shm_ptr != MAP_FAILED) {
+        size_t old_frame = (size_t)surface->stride * surface->height * 4;
+        size_t copy_size = old_frame < frame_size ? old_frame : frame_size;
+        memcpy(shm_ptr, (uint8_t *)surface->shm_ptr + surface->cur_buf * old_frame,
+               copy_size);
+        munmap(surface->shm_ptr, surface->shm_size);
     }
+    if (surface->shm_fd >= 0)
+        close(surface->shm_fd);
 
     surface->shm_fd = shm_fd;
     surface->shm_ptr = shm_ptr;
     surface->shm_size = shm_size;
+    surface->stride = resp.stride;
+    surface->surface_id = resp.surface_id;
+    surface->cur_buf = 0;
+
+    LOGI("Remote surface created: id=%u %ux%u stride=%u shm_size=%zu\n",
+         resp.surface_id, surface->width, surface->height, resp.stride, shm_size);
+    return 0;
+}
+
+struct AndroidDisplaySurface *create_android_surface(
+    struct AndroidDisplayContext *ctx,
+    uint32_t width, uint32_t height, bool for_cursor)
+{
+    if (!ctx) return NULL;
+
+    struct AndroidDisplaySurface *surface = calloc(1, sizeof(*surface));
+    if (!surface) return NULL;
+
+    surface->shm_fd = -1;
+    surface->shm_ptr = NULL;
+    surface->shm_size = 0;
     surface->width = width;
     surface->height = height;
-    surface->stride = stride;
-    surface->surface_id = resp.surface_id;
+    surface->stride = width; /* default stride = width */
+    surface->surface_id = 0;
     surface->cur_buf = 0;
     surface->for_cursor = for_cursor;
 
-    LOGI("Surface created: id=%u %ux%u stride=%u shm_size=%zu\n",
-         resp.surface_id, width, height, stride, shm_size);
+    /* Try to create on the app; if app isn't connected, use a local buffer */
+    if (try_create_remote_surface(ctx, surface) == 0) {
+        return surface;
+    }
+
+    /* App not available — allocate a local anonymous buffer so guest can render */
+    LOGI("App not connected, creating local surface %ux%u\n", width, height);
+    size_t frame_size = (size_t)width * height * 4;
+    size_t shm_size = frame_size * 2;
+    void *shm_ptr = mmap(NULL, shm_size, PROT_READ | PROT_WRITE,
+                         MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+    if (shm_ptr == MAP_FAILED) {
+        LOGE("Failed to allocate local surface buffer\n");
+        free(surface);
+        return NULL;
+    }
+
+    surface->shm_fd = -1;
+    surface->shm_ptr = shm_ptr;
+    surface->shm_size = shm_size;
 
     return surface;
 }
@@ -586,9 +669,11 @@ void destroy_android_surface(
 {
     if (!ctx || !surface) return;
 
-    struct msg_destroy_surface payload = { .surface_id = surface->surface_id };
-    send_header_and_payload(ctx->socket_fd, MSG_DESTROY_SURFACE,
-                            &payload, sizeof(payload));
+    if (ctx->socket_fd >= 0) {
+        struct msg_destroy_surface payload = { .surface_id = surface->surface_id };
+        send_header_and_payload(ctx->socket_fd, MSG_DESTROY_SURFACE,
+                                &payload, sizeof(payload));
+    }
 
     if (surface->shm_ptr && surface->shm_ptr != MAP_FAILED)
         munmap(surface->shm_ptr, surface->shm_size);
@@ -641,21 +726,17 @@ static void stop_input_thread(struct AndroidDisplayContext *ctx) {
     }
 }
 
-/* Reconnect input socket and restart input thread. */
+/* Accept input client and restart input thread. */
 static void reconnect_input(struct AndroidDisplayContext *ctx) {
     stop_input_thread(ctx);
     if (ctx->keyboard_fd >= 0 || ctx->touchscreen_fd >= 0) {
-        char isock[128];
-        snprintf(isock, sizeof(isock),
-                 "crosvm-display-%s-input", ctx->service_name);
-        ctx->input_socket_fd = connect_abstract_socket(isock, 10);
-        if (ctx->input_socket_fd >= 0) {
+        int client_fd = try_accept(ctx->input_listen_fd);
+        if (client_fd >= 0) {
+            ctx->input_socket_fd = client_fd;
             atomic_store(&ctx->input_thread_running, true);
             pthread_create(&ctx->input_thread, NULL,
                            input_thread_func, ctx);
-            LOGI("Input thread restarted after reconnect\n");
-        } else {
-            LOGE("Input reconnect failed\n");
+            LOGI("Input client connected and thread started (fd=%d)\n", client_fd);
         }
     }
 }
@@ -671,64 +752,14 @@ static int do_full_reconnect(struct AndroidDisplayContext *ctx,
         return -1;
     }
 
-    /* Re-create surface on new connection */
-    struct msg_create_surface csurf = {
-        .width = surface->width,
-        .height = surface->height,
-        .for_cursor = surface->for_cursor ? 1 : 0,
-    };
-    if (send_header_and_payload(ctx->socket_fd, MSG_CREATE_SURFACE,
-                                &csurf, sizeof(csurf)) < 0) {
-        LOGE("Reconnect: failed to send CREATE_SURFACE\n");
+    if (try_create_remote_surface(ctx, surface) != 0) {
+        LOGE("Reconnect: surface creation failed\n");
         close(ctx->socket_fd);
         ctx->socket_fd = -1;
         return -1;
     }
 
-    struct msg_header hdr;
-    struct msg_surface_created resp;
-    int shm_fd = -1;
-    if (recv_msg_with_fd(ctx->socket_fd, &hdr, &resp, sizeof(resp), &shm_fd) < 0
-        || hdr.type != MSG_SURFACE_CREATED || shm_fd < 0) {
-        LOGE("Reconnect: failed to recv SURFACE_CREATED\n");
-        if (shm_fd >= 0) close(shm_fd);
-        close(ctx->socket_fd);
-        ctx->socket_fd = -1;
-        return -1;
-    }
-
-    size_t frame_size = (size_t)resp.stride * surface->height * 4;
-    size_t shm_size = frame_size * 2;
-    void *shm_ptr = mmap(NULL, shm_size, PROT_READ | PROT_WRITE,
-                         MAP_SHARED, shm_fd, 0);
-    if (shm_ptr == MAP_FAILED) {
-        LOGE("Reconnect: mmap failed\n");
-        close(shm_fd);
-        close(ctx->socket_fd);
-        ctx->socket_fd = -1;
-        return -1;
-    }
-
-    /* Copy current frame to new buffer */
-    size_t old_frame = (size_t)surface->stride * surface->height * 4;
-    size_t copy_size = old_frame < frame_size ? old_frame : frame_size;
-    memcpy(shm_ptr, (uint8_t *)surface->shm_ptr + surface->cur_buf * old_frame,
-           copy_size);
-
-    /* Swap to new shm */
-    munmap(surface->shm_ptr, surface->shm_size);
-    close(surface->shm_fd);
-    surface->shm_fd = shm_fd;
-    surface->shm_ptr = shm_ptr;
-    surface->shm_size = shm_size;
-    surface->stride = resp.stride;
-    surface->surface_id = resp.surface_id;
-    surface->cur_buf = 0;
-
-    LOGI("Reconnected: surface %u re-created %ux%u\n",
-         resp.surface_id, surface->width, surface->height);
-
-    /* Post the frame we just copied */
+    /* Post the frame that was copied into buffer 0 by try_create_remote_surface */
     struct msg_post_buffer p2 = {
         .surface_id = surface->surface_id,
         .buffer_index = 0,
@@ -775,19 +806,28 @@ void post_android_surface_buffer(
 
     /* Swap to other buffer for double-buffering */
     surface->cur_buf = 1 - surface->cur_buf;
+
+    /* If input thread isn't running but we have event device fds, keep trying to accept.
+     * The app's input connect thread may connect at any time after crosvm starts. */
+    if (!atomic_load(&ctx->input_thread_running) &&
+        (ctx->keyboard_fd >= 0 || ctx->touchscreen_fd >= 0)) {
+        reconnect_input(ctx);
+    }
 }
 
-/* Reconnect the display socket */
+/* Accept a new display client connection (non-blocking) */
 static int reconnect_display(struct AndroidDisplayContext *ctx) {
     if (ctx->socket_fd >= 0) {
         close(ctx->socket_fd);
         ctx->socket_fd = -1;
     }
 
-    char socket_name[128];
-    snprintf(socket_name, sizeof(socket_name), "crosvm-display-%s", ctx->service_name);
-    ctx->socket_fd = connect_abstract_socket(socket_name, 30);
-    return (ctx->socket_fd >= 0) ? 0 : -1;
+    int client_fd = try_accept(ctx->listen_fd);
+    if (client_fd < 0) return -1;
+
+    ctx->socket_fd = client_fd;
+    LOGI("Display client connected (fd=%d)\n", client_fd);
+    return 0;
 }
 
 void android_display_flip_to(
@@ -808,16 +848,20 @@ void android_display_start_input(
     if (!ctx) return;
     if (atomic_load(&ctx->input_thread_running)) return;
 
-    /* Connect to the dedicated input socket */
-    char input_socket_name[128];
-    snprintf(input_socket_name, sizeof(input_socket_name),
-             "crosvm-display-%s-input", ctx->service_name);
-    ctx->input_socket_fd = connect_abstract_socket(input_socket_name, 30);
-    if (ctx->input_socket_fd < 0) return;
-
+    /* Store fds for later use when app connects */
     ctx->keyboard_fd = keyboard_fd;
     ctx->touchscreen_fd = touchscreen_fd;
     ctx->mouse_fd = mouse_fd;
+
+    /* Try to accept an input client (non-blocking) */
+    int client_fd = try_accept(ctx->input_listen_fd);
+    if (client_fd < 0) {
+        LOGI("Input: no client yet, will accept on reconnect (kb=%d, ts=%d, mouse=%d)\n",
+             keyboard_fd, touchscreen_fd, mouse_fd);
+        return;
+    }
+
+    ctx->input_socket_fd = client_fd;
     atomic_store(&ctx->input_thread_running, true);
 
     if (pthread_create(&ctx->input_thread, NULL, input_thread_func, ctx) != 0) {
@@ -826,6 +870,6 @@ void android_display_start_input(
         return;
     }
 
-    LOGI("Input thread started (kb_fd=%d, ts_fd=%d, mouse_fd=%d)\n",
+    LOGI("Input client connected and thread started (kb=%d, ts=%d, mouse=%d)\n",
          keyboard_fd, touchscreen_fd, mouse_fd);
 }
